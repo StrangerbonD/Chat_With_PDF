@@ -13,6 +13,7 @@ from app.security import hash_password
 from app.routes_auth import router as auth_router
 from app.routes_admin import router as admin_router
 from app.routes import router as main_router
+from app.mcp_server import mcp_router
 from sqlalchemy import select
 import uuid
 
@@ -110,3 +111,4 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(main_router)
+app.include_router(mcp_router)

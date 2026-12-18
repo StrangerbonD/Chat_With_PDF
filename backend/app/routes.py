@@ -1,6 +1,6 @@
 import os
 import tempfile
-from typing import Annotated
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
@@ -12,6 +12,7 @@ from app.database import get_db, Document, User
 from app.deps import get_current_user
 from app.pdf_processor import compute_sha256, extract_text_with_temp_file, chunk_pages
 from app.rag import embed_chunks, embed_query, generate_answer
+from app.agent import run_pdf_agent
 from app.vector_store import add_chunks, delete_document_chunks, query_chunks
 
 import uuid
@@ -170,6 +171,11 @@ class ChatRequest(BaseModel):
     question: str
 
 
+class AgentChatRequest(BaseModel):
+    document_id: Optional[str] = None
+    question: str
+
+
 @chat_router.post("")
 @chat_router.post("/")
 async def chat(
@@ -204,7 +210,38 @@ async def chat(
     else:
         source_pages = []
 
-    return {"answer": answer, "source_pages": source_pages}
+    return {"answer": answer, "source_pages": source_pages, "mode": "rag"}
+
+
+@chat_router.post("/agent")
+@chat_router.post("/agent/")
+async def chat_agent(
+    body: AgentChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    question = (body.question or "").strip()
+    if not question:
+        raise HTTPException(400, "Question cannot be empty")
+
+    if body.document_id:
+        doc = (
+            await db.execute(
+                select(Document).where(
+                    Document.id == body.document_id,
+                    Document.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not doc:
+            raise HTTPException(404, "Document not found")
+
+    return await run_pdf_agent(
+        question=question,
+        user=current_user,
+        db=db,
+        active_document_id=body.document_id,
+    )
 
 
 # ── Register sub-routers on main router ──────────────────────────────────────

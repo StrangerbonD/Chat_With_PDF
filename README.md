@@ -323,11 +323,33 @@ sudo certbot --nginx -d yourdomain.com
 | GET | / | List uploaded documents for current user |
 | DELETE | /{document_id} | Remove document record and its vector chunks |
 
-### RAG Chat (`/api/chat`)
+### RAG and AI Agent Chat (`/api/chat`)
 
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | / | Submit query against document; returns answer and source pages |
+| POST | / | Submit query against document (standard RAG); returns answer and source pages |
+| POST | /agent | Multi-step Gemini AI Agent with tool calling (`list_user_documents`, `search_document`, `read_page_range`, `get_document_overview`, `send_summary_email`) and tool trace |
+
+### Model Context Protocol (`/mcp`)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | /mcp/info | Public MCP server metadata, tool catalog, and resource templates |
+| POST | /mcp | Streamable HTTP JSON-RPC 2.0 MCP endpoint (Bearer JWT required for user data) |
+
+Connect local MCP clients (Claude Desktop, Cursor, VS Code, Antigravity) via stdio:
+
+```json
+{
+  "mcpServers": {
+    "chat-with-pdf": {
+      "command": "e:/AI project/chat-with-pdf/backend/venv/Scripts/python.exe",
+      "args": ["-m", "app.mcp_server", "--email", "your-email@gmail.com"],
+      "cwd": "e:/AI project/chat-with-pdf/backend"
+    }
+  }
+}
+```
 
 ### Administration (`/api/admin`)
 
