@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     brevo_sender_name: str = "Chat with PDF"
     gas_mail_url: str = ""
     gas_mail_secret: str = ""
+    gas_reply_to: str = "bondhondas016@gmail.com"
     resend_api_key: str = ""
 
     @property

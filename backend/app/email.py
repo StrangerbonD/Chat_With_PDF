@@ -13,43 +13,61 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+def _build_plain_text(body: str, code: Optional[str] = None, full_name: Optional[str] = None) -> str:
+    greeting = f"Hello {full_name.strip()}," if full_name and full_name.strip() else "Hello,"
+    lines = [greeting, "", body.strip()]
+    if code:
+        lines.extend([
+            "",
+            "Your 6-digit verification code is:",
+            "",
+            f"    {code}",
+            "",
+            "This code is valid for 5 minutes. If you did not request this email, you can safely ignore it.",
+        ])
+    lines.extend([
+        "",
+        "Best regards,",
+        "Bondhon Das",
+        "Chat with PDF",
+    ])
+    return "\n".join(lines)
+
+
 def _generate_html(subject: str, body: str, code: Optional[str] = None, full_name: Optional[str] = None) -> str:
-    safe_name = html.escape(full_name.strip()) if full_name else ""
-    name_str = f" <strong>{safe_name}</strong>" if safe_name else ""
+    safe_name = html.escape(full_name.strip()) if full_name and full_name.strip() else ""
+    greeting = f"Hello {safe_name}," if safe_name else "Hello,"
+
+    body_paragraphs = "".join(
+        f"<p style=\"margin: 0 0 12px 0; color: #222222; font-size: 14px; line-height: 1.6;\">{html.escape(line)}</p>"
+        for line in body.split("\n")
+        if line.strip()
+    )
+
     code_block = ""
     if code:
         safe_code = html.escape(code)
         code_block = f"""
-        <div style="background-color: #f0fdf4; border: 1px dashed #16a34a; border-radius: 12px; padding: 20px; text-align: center; margin: 20px 0;">
-            <span style="font-family: 'Courier New', Courier, monospace; font-size: 36px; font-weight: 800; letter-spacing: 8px; color: #166534; display: inline-block;">{safe_code}</span>
-        </div>
-        <p style="color: #dc2626; font-size: 13px; font-weight: 700; margin-bottom: 6px;">
-            Do not share this code with anyone.
+        <p style="margin: 16px 0 8px 0; color: #222222; font-size: 14px; line-height: 1.6;">
+            Your 6-digit verification code is:
         </p>
-        <p style="color: #64748b; font-size: 13px; margin-top: 2px; margin-bottom: 24px;">
-            (This code will expire in 5 minutes)
+        <p style="margin: 8px 0 16px 0; padding: 12px 16px; background-color: #f5f5f5; border-radius: 6px; font-family: 'Courier New', Courier, monospace; font-size: 24px; font-weight: 700; letter-spacing: 6px; color: #111111; display: inline-block;">
+            {safe_code}
+        </p>
+        <p style="margin: 0 0 16px 0; color: #555555; font-size: 13px; line-height: 1.6;">
+            This code is valid for 5 minutes. If you did not request this email, you can safely ignore it.
         </p>
         """
-    body_paragraphs = "".join(
-        f"<p style=\"color: #475569; font-size: 14px; line-height: 1.6; margin-bottom: 12px;\">{html.escape(line)}</p>"
-        for line in body.split("\n")
-        if line.strip()
-        and not line.startswith("Your verification code is:")
-        and not line.startswith("Your password reset code is:")
-        and not line.startswith("Your code is:")
-    )
 
     return f"""
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 32px 24px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff;">
-        <h2 style="color: #0e3b2e; font-size: 22px; font-weight: 800; margin-top: 0; margin-bottom: 16px; letter-spacing: -0.5px;">Chat with PDF</h2>
-        <p style="color: #1e293b; font-size: 15px; margin-bottom: 12px;">Hello{name_str},</p>
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 520px; padding: 16px; color: #222222;">
+        <p style="margin: 0 0 12px 0; font-size: 14px; line-height: 1.6;">{greeting}</p>
         {body_paragraphs}
         {code_block}
-        <hr style="border: none; border-top: 1px solid #f1f5f9; margin: 24px 0;" />
-        <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 0;">
+        <p style="margin: 20px 0 0 0; color: #444444; font-size: 14px; line-height: 1.6;">
             Best regards,<br/>
-            <strong>Bondhon Das</strong><br/>
-            <span style="color: #64748b; font-size: 12px;">Chat with PDF</span>
+            Bondhon Das<br/>
+            Chat with PDF
         </p>
     </div>
     """
@@ -65,12 +83,13 @@ async def send_email(
     """
     Send an email via:
     1. Console logging (always logs OTP in server terminal)
-    2. Google Apps Script HTTPS Bridge (Port 443 - sends directly from bondhondas16@gmail.com, works on Render free tier)
-    3. Brevo HTTPS API (Port 443 - works on Render free tier for any recipient)
-    4. Direct Gmail / Standard SMTP (STARTTLS, Port 587 - works locally for any recipient)
+    2. Google Apps Script HTTPS Bridge (Port 443 - works on Render free tier)
+    3. Brevo HTTPS API (Port 443 Fallback)
+    4. Direct Gmail / Standard SMTP (STARTTLS, Port 587 - local fallback)
     5. Resend HTTPS API (Fallback)
     """
     s = get_settings()
+    plain_text = _build_plain_text(body, code=code, full_name=full_name)
     html_content = _generate_html(subject, body, code=code, full_name=full_name)
 
     # 1. Always log to server console
@@ -87,20 +106,20 @@ async def send_email(
         to,
         subject,
         code_display,
-        body,
+        plain_text,
     )
 
-    # 2. Google Apps Script HTTPS Bridge (Port 443 - direct from user's Gmail, never blocked by Render)
+    # 2. Google Apps Script HTTPS Bridge (Port 443 - never blocked by Render)
     if s.gas_mail_url:
         try:
             payload = {
                 "secret": s.gas_mail_secret.strip(),
                 "to": to.strip(),
                 "subject": subject,
-                "body": body,
+                "body": plain_text,
                 "htmlBody": html_content,
                 "senderName": s.brevo_sender_name or "Chat with PDF",
-                "replyTo": s.brevo_sender_email or s.smtp_from or "bondhondas16@gmail.com",
+                "replyTo": (s.gas_reply_to or "bondhondas016@gmail.com").strip(),
             }
             async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
                 res = await client.post(
@@ -122,17 +141,17 @@ async def send_email(
         except Exception as exc:  # noqa: BLE001
             logger.error("Google Apps Script attempt failed: %s", exc)
 
-    # 3. Brevo HTTP API (Port 443 HTTPS - best for Render free tier, sends to any recipient)
+    # 3. Brevo HTTP API (Port 443 HTTPS)
     if s.brevo_api_key:
         try:
             sender_email = s.brevo_sender_email or s.smtp_from or "bondhondas16@gmail.com"
-            sender_name = s.brevo_sender_name or "Bondhon Das"
+            sender_name = s.brevo_sender_name or "Chat with PDF"
             payload = {
                 "sender": {"name": sender_name, "email": sender_email.strip()},
                 "to": [{"email": to.strip()}],
                 "subject": subject,
                 "htmlContent": html_content,
-                "textContent": body,
+                "textContent": plain_text,
             }
             async with httpx.AsyncClient(timeout=6.0) as client:
                 res = await client.post(
@@ -150,15 +169,15 @@ async def send_email(
         except Exception as exc:  # noqa: BLE001
             logger.error("Brevo API attempt failed: %s", exc)
 
-    # 3. Direct Gmail / Standard SMTP (Direct from bondhondas16@gmail.com to any recipient)
+    # 4. Direct Gmail / Standard SMTP (Local fallback)
     if s.smtp_user and s.smtp_password:
         from_email = s.smtp_from or "bondhondas16@gmail.com"
         message = MIMEMultipart("alternative")
-        message["From"] = f"Bondhon Das <{from_email}>"
+        message["From"] = f"Chat with PDF <{from_email}>"
         message["Reply-To"] = from_email
         message["To"] = to.strip()
         message["Subject"] = subject
-        message.attach(MIMEText(body, "plain", "utf-8"))
+        message.attach(MIMEText(plain_text, "plain", "utf-8"))
         message.attach(MIMEText(html_content, "html", "utf-8"))
 
         clean_pass = s.smtp_password.replace(" ", "").strip()
@@ -177,17 +196,16 @@ async def send_email(
         except Exception as exc:  # noqa: BLE001
             logger.warning("SMTP delivery attempt concluded (%s).", exc)
 
-    # 4. Resend HTTP API (Fallback)
+    # 5. Resend HTTP API (Fallback)
     if s.resend_api_key:
         try:
             from_addr = s.smtp_from if (s.smtp_from and "@resend.dev" in s.smtp_from) else "onboarding@resend.dev"
             payload = {
-                "from": f"Bondhon Das (bondhondas16@gmail.com) <{from_addr}>",
+                "from": f"Chat with PDF <{from_addr}>",
                 "to": [to.strip()],
                 "subject": subject,
-                "text": body,
+                "text": plain_text,
                 "html": html_content,
-                "reply_to": "bondhondas16@gmail.com",
             }
             async with httpx.AsyncClient(timeout=6.0) as client:
                 res = await client.post(

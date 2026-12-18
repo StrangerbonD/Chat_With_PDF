@@ -263,8 +263,8 @@ async def register(
 
     delivered = await send_email(
         to=email,
-        subject="Verify your email - Chat with PDF",
-        body=f"Your 6-digit verification code is: {code}\n\nPlease enter this code to complete your registration. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        subject="Your Chat with PDF verification code",
+        body="Thank you for registering with Chat with PDF.",
         code=code,
         full_name=user.full_name,
     )
@@ -386,14 +386,19 @@ async def resend_code(
     await db.commit()
 
     subject_map = {
-        "verify_email": "Verify your email - Chat with PDF",
-        "reset_password": "Your password reset code - Chat with PDF",
+        "verify_email": "Your Chat with PDF verification code",
+        "reset_password": "Your Chat with PDF password reset code",
     }
-    subject = subject_map.get(body.purpose, "Your verification code")
+    body_map = {
+        "verify_email": "Thank you for registering with Chat with PDF.",
+        "reset_password": "We received a request to reset your Chat with PDF password.",
+    }
+    subject = subject_map.get(body.purpose, "Your Chat with PDF verification code")
+    email_body = body_map.get(body.purpose, "Please use the code below to continue with Chat with PDF.")
     delivered = await send_email(
         to=email,
         subject=subject,
-        body=f"Your 6-digit code is: {code}\n\nIt expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        body=email_body,
         code=code,
         full_name=user.full_name,
     )
@@ -491,21 +496,17 @@ async def login(
     login_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     user_name = user.full_name or "User"
     email_body = (
-        f"Hello {user_name},\n\n"
-        f"A new login to your Chat with PDF account was detected.\n\n"
+        f"A new sign-in to your Chat with PDF account was recorded.\n"
         f"Account: {user.email}\n"
-        f"Time: {login_time}\n\n"
-        f"If this was you, you can safely ignore this notification.\n"
-        f"If you did not initiate this login, please reset your password immediately.\n\n"
-        f"Best regards,\n"
-        f"Bondhon Das (bondhondas16@gmail.com)\n"
-        f"Chat with PDF"
+        f"Time: {login_time}\n"
+        f"If this was you, no action is needed. If you did not sign in, please reset your password."
     )
     background_tasks.add_task(
         send_email,
         to=user.email,
-        subject="Security Notification: Successful Login to Chat with PDF",
+        subject="New sign-in to your Chat with PDF account",
         body=email_body,
+        full_name=user_name,
     )
 
     return {"access_token": access_token, "token_type": "bearer"}
@@ -693,8 +694,8 @@ async def forgot_password(
 
         delivered = await send_email(
             to=email,
-            subject="Password reset code - Chat with PDF",
-            body=f"Your password reset code is: {code}\n\nIt expires in {_OTP_EXPIRE_MINUTES} minutes.",
+            subject="Your Chat with PDF password reset code",
+            body="We received a request to reset your Chat with PDF password.",
             code=code,
             full_name=user.full_name,
         )
@@ -734,8 +735,8 @@ async def test_email(to: Optional[str] = None):
     }
 
     test_code = "123456"
-    test_subject = "Test Email Diagnostic - Chat with PDF"
-    test_body = f"This is a test verification email from Chat with PDF.\nYour test code is: {test_code}"
+    test_subject = "Your Chat with PDF verification code"
+    test_body = "Thank you for registering with Chat with PDF."
 
     try:
         delivered = await send_email(
