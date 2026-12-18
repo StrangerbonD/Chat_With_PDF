@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     max_file_mb: int = 20
     max_pages: int = 200
     brevo_api_key: str = ""
+    brevo_sender_email: str = "bondhondas16@gmail.com"
+    brevo_sender_name: str = "Chat with PDF"
+    gas_mail_url: str = ""
+    gas_mail_secret: str = ""
     resend_api_key: str = ""
 
     @property

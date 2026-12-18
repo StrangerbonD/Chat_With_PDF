@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import api from '../services/api'
 import { useTheme } from '../context/ThemeContext'
+import { validateEmailClient } from '../utils/emailValidation'
 
 export default function Register() {
   const navigate = useNavigate()
@@ -17,11 +18,30 @@ export default function Register() {
   async function handleSubmit(e) {
     e.preventDefault()
     setError('')
+
+    const check = validateEmailClient(form.email)
+    if (!check.valid) {
+      setError(check.error)
+      return
+    }
+
     setLoading(true)
     try {
-      const res = await api.post('/api/auth/register', form)
+      const normalizedEmail = check.email
+      const res = await api.post('/api/auth/register', {
+        full_name: form.full_name.trim(),
+        email: normalizedEmail,
+        password: form.password,
+      })
+      const expiresInMs = (res.data?.expires_in_seconds || 300) * 1000
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('pending_verify_email', normalizedEmail)
+        localStorage.removeItem('pending_verify_code')
+        localStorage.setItem(`otp_expires_at_${normalizedEmail}`, String(Date.now() + expiresInMs))
+        localStorage.setItem(`resend_cooldown_${normalizedEmail}`, String(Date.now() + expiresInMs))
+      }
       navigate('/verify-email', {
-        state: { email: form.email, code: res.data?.code },
+        state: { email: normalizedEmail },
       })
     } catch (err) {
       const msg = err.response?.data?.detail

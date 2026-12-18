@@ -1,14 +1,19 @@
 import { useState } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate, useLocation, Link } from 'react-router-dom'
 import api from '../services/api'
 import { useAuth } from '../context/AuthContext'
 import { useTheme } from '../context/ThemeContext'
 
 export default function Login() {
   const navigate = useNavigate()
+  const location = useLocation()
   const { login } = useAuth()
   const { theme, toggleTheme } = useTheme()
-  const [form, setForm] = useState({ email: '', password: '' })
+  const [form, setForm] = useState({
+    email: location.state?.email || '',
+    password: '',
+  })
+  const [infoMsg] = useState(location.state?.message || '')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -21,7 +26,10 @@ export default function Login() {
     setError('')
     setLoading(true)
     try {
-      const res = await api.post('/api/auth/login', form)
+      const res = await api.post('/api/auth/login', {
+        email: form.email.trim().toLowerCase(),
+        password: form.password,
+      })
       const token = res.data.access_token
       const meRes = await api.get('/api/auth/me', {
         headers: { Authorization: `Bearer ${token}` },
@@ -49,6 +57,7 @@ export default function Login() {
           </button>
         </div>
 
+        {infoMsg && <p className="text-green-600 dark:text-green-400 text-sm mb-3">{infoMsg}</p>}
         {error && <p className="text-red-600 dark:text-red-400 text-sm mb-3">{error}</p>}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-3">

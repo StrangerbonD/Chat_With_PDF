@@ -18,6 +18,7 @@ from app.config import get_settings
 from app.database import get_db, User, RefreshToken, VerificationCode
 from app.deps import get_current_user
 from app.email import send_email
+from app.email_validation import validate_email_address
 from app.security import (
     hash_password,
     verify_password,
@@ -37,6 +38,16 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 _PASSWORD_REGEX = r"^(?=.*[A-Za-z])(?=.*\d).+$"
 _COOKIE_NAME = "refresh_token"
 _COOKIE_PATH = "/api/auth"
+_OTP_EXPIRE_MINUTES = 5
+_OTP_RESEND_COOLDOWN_SECONDS = _OTP_EXPIRE_MINUTES * 60
+
+
+def _format_wait_time(seconds: int) -> str:
+    sec = max(1, int(seconds))
+    mins, rem = divmod(sec, 60)
+    if mins > 0:
+        return f"{mins}m {rem}s"
+    return f"{rem}s"
 
 
 # ---------------------------------------------------------------------------
@@ -44,7 +55,7 @@ _COOKIE_PATH = "/api/auth"
 # ---------------------------------------------------------------------------
 
 class RegisterBody(BaseModel):
-    email: EmailStr
+    email: str
     password: str
     full_name: str
 
@@ -67,7 +78,7 @@ class VerifyEmailBody(BaseModel):
 
 
 class ResendCodeBody(BaseModel):
-    email: EmailStr
+    email: str
     purpose: str = "verify_email"
 
 
@@ -77,7 +88,7 @@ class LoginBody(BaseModel):
 
 
 class ForgotPasswordBody(BaseModel):
-    email: EmailStr
+    email: str
 
 
 class ResetPasswordBody(BaseModel):
@@ -122,7 +133,7 @@ def _set_refresh_cookie(response: Response, token: str, max_age: int) -> None:
         key=_COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="lax",
+        samesite="none" if s.is_cookie_secure else "lax",
         secure=s.is_cookie_secure,
         path=_COOKIE_PATH,
         max_age=max_age,
@@ -135,7 +146,7 @@ def _clear_refresh_cookie(response: Response) -> None:
         key=_COOKIE_NAME,
         path=_COOKIE_PATH,
         httponly=True,
-        samesite="lax",
+        samesite="none" if s.is_cookie_secure else "lax",
         secure=s.is_cookie_secure,
     )
 
@@ -150,7 +161,7 @@ async def _get_user_by_email(
 async def _get_latest_verification_code(
     db: AsyncSession, user_id: str, purpose: str, include_used: bool = False
 ) -> Optional[VerificationCode]:
-    """Return the most-recent non-expired code for a user/purpose."""
+    """Return the most-recent code for a user/purpose (caller checks expiry)."""
     q = select(VerificationCode).where(
         VerificationCode.user_id == user_id,
         VerificationCode.purpose == purpose,
@@ -159,10 +170,21 @@ async def _get_latest_verification_code(
         q = q.where(VerificationCode.used == False)  # noqa: E712
     q = q.order_by(VerificationCode.created_at.desc())
     result = await db.execute(q)
-    vc = result.scalar_one_or_none()
-    if vc and _to_utc(vc.expires_at) > _now():
-        return vc
-    return None
+    return result.scalars().first()
+
+
+async def _invalidate_unused_codes(
+    db: AsyncSession, user_id: str, purpose: str
+) -> None:
+    await db.execute(
+        update(VerificationCode)
+        .where(
+            VerificationCode.user_id == user_id,
+            VerificationCode.purpose == purpose,
+            VerificationCode.used == False,  # noqa: E712
+        )
+        .values(used=True)
+    )
 
 
 async def _revoke_all_refresh_tokens(db: AsyncSession, user_id: str) -> None:
@@ -178,27 +200,55 @@ async def _revoke_all_refresh_tokens(db: AsyncSession, user_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
-async def register(body: RegisterBody, db: AsyncSession = Depends(get_db)):
-    email = body.email.lower().strip()
+async def register(
+    body: RegisterBody,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    is_valid_email, email_or_err = await validate_email_address(body.email, check_mx=True)
+    if not is_valid_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=email_or_err,
+        )
+    email = email_or_err
 
     existing = await _get_user_by_email(db, email)
     if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Email already registered",
+        if existing.is_verified:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A user with this email already exists. Please log in.",
+            )
+        # User registered previously but has not verified their email yet.
+        # Enforce 5-minute cooldown before issuing another verification code.
+        active_code = await _get_latest_verification_code(db, existing.id, "verify_email")
+        if active_code and _to_utc(active_code.created_at) > _now() - timedelta(seconds=_OTP_RESEND_COOLDOWN_SECONDS):
+            elapsed = (_now() - _to_utc(active_code.created_at)).total_seconds()
+            remaining = int(_OTP_RESEND_COOLDOWN_SECONDS - elapsed)
+            if remaining > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"A verification code was already sent to this email. Please verify using that code or wait {_format_wait_time(remaining)} to request a new one.",
+                )
+        existing.hashed_password = hash_password(body.password)
+        existing.full_name = body.full_name.strip()
+        user = existing
+    else:
+        import uuid as _uuid
+        user = User(
+            id=str(_uuid.uuid4()),
+            email=email,
+            hashed_password=hash_password(body.password),
+            full_name=body.full_name.strip(),
+            is_verified=False,
         )
+        db.add(user)
 
-    import uuid as _uuid
-    user = User(
-        id=str(_uuid.uuid4()),
-        email=email,
-        hashed_password=hash_password(body.password),
-        full_name=body.full_name.strip(),
-        is_verified=False,
-    )
-    db.add(user)
     await db.flush()  # populate user.id before creating child rows
 
+    import uuid as _uuid
+    await _invalidate_unused_codes(db, user.id, "verify_email")
     code = generate_code()
     code_hash = hash_code(code)
     verification = VerificationCode(
@@ -206,18 +256,29 @@ async def register(body: RegisterBody, db: AsyncSession = Depends(get_db)):
         user_id=user.id,
         code_hash=code_hash,
         purpose="verify_email",
-        expires_at=_now() + timedelta(minutes=10),
+        expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
     )
     db.add(verification)
     await db.commit()
 
-    await send_email(
+    delivered = await send_email(
         to=email,
-        subject="Verify your email",
-        body=f"Your verification code is: {code}\n\nIt expires in 10 minutes.",
+        subject="Verify your email - Chat with PDF",
+        body=f"Your 6-digit verification code is: {code}\n\nPlease enter this code to complete your registration. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        code=code,
+        full_name=user.full_name,
     )
+    if not delivered:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to send verification email. Please check email configuration and try again.",
+        )
 
-    return {"message": "Check your email for the verification code", "code": code}
+    return {
+        "message": f"A 6-digit verification code has been sent to {email}. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        "email": email,
+        "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -230,11 +291,19 @@ async def verify_email(body: VerifyEmailBody, db: AsyncSession = Depends(get_db)
 
     user = await _get_user_by_email(db, email)
     if not user:
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Invalid verification code")
 
     vc = await _get_latest_verification_code(db, user.id, "verify_email")
     if not vc:
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Invalid verification code")
+
+    if _to_utc(vc.expires_at) <= _now():
+        vc.used = True
+        await db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Verification code has expired (valid for 5 minutes). Please request a new code.",
+        )
 
     # Increment attempt count first
     vc.attempts += 1
@@ -242,11 +311,11 @@ async def verify_email(body: VerifyEmailBody, db: AsyncSession = Depends(get_db)
     if vc.attempts > 5:
         vc.used = True
         await db.commit()
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Too many invalid attempts. Please request a new code.")
 
-    if vc.code_hash != hash_code(body.code):
+    if vc.code_hash != hash_code(body.code.strip()):
         await db.commit()
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Invalid verification code")
 
     # Correct code
     vc.used = True
@@ -261,15 +330,28 @@ async def verify_email(body: VerifyEmailBody, db: AsyncSession = Depends(get_db)
 # ---------------------------------------------------------------------------
 
 @router.post("/resend-code")
-async def resend_code(body: ResendCodeBody, db: AsyncSession = Depends(get_db)):
+async def resend_code(
+    body: ResendCodeBody,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
     import uuid as _uuid
 
-    email = body.email.lower().strip()
+    is_valid_email, email_or_err = await validate_email_address(body.email, check_mx=False)
+    if not is_valid_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=email_or_err,
+        )
+    email = email_or_err
     _success_msg = {"message": "Code sent if account exists"}
 
     user = await _get_user_by_email(db, email)
     if not user:
         return _success_msg
+
+    if user.is_verified and body.purpose == "verify_email":
+        return {"message": "This email is already verified. You can log in directly."}
 
     # Check rate limit: last code for this purpose
     q = (
@@ -281,14 +363,16 @@ async def resend_code(body: ResendCodeBody, db: AsyncSession = Depends(get_db)):
         .order_by(VerificationCode.created_at.desc())
     )
     result = await db.execute(q)
-    last_code = result.scalar_one_or_none()
+    last_code = result.scalars().first()
 
-    if last_code and _to_utc(last_code.created_at) > _now() - timedelta(seconds=60):
+    if last_code and _to_utc(last_code.created_at) > _now() - timedelta(seconds=_OTP_RESEND_COOLDOWN_SECONDS):
+        remaining = _OTP_RESEND_COOLDOWN_SECONDS - int((_now() - _to_utc(last_code.created_at)).total_seconds())
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Wait before resending",
+            detail=f"Please wait {_format_wait_time(remaining)} before requesting a new code.",
         )
 
+    await _invalidate_unused_codes(db, user.id, body.purpose)
     code = generate_code()
     code_hash = hash_code(code)
     vc = VerificationCode(
@@ -296,23 +380,34 @@ async def resend_code(body: ResendCodeBody, db: AsyncSession = Depends(get_db)):
         user_id=user.id,
         code_hash=code_hash,
         purpose=body.purpose,
-        expires_at=_now() + timedelta(minutes=10),
+        expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
     )
     db.add(vc)
     await db.commit()
 
     subject_map = {
-        "verify_email": "Your verification code",
-        "reset_password": "Your password reset code",
+        "verify_email": "Verify your email - Chat with PDF",
+        "reset_password": "Your password reset code - Chat with PDF",
     }
-    subject = subject_map.get(body.purpose, "Your code")
-    await send_email(
+    subject = subject_map.get(body.purpose, "Your verification code")
+    delivered = await send_email(
         to=email,
         subject=subject,
-        body=f"Your code is: {code}\n\nIt expires in 10 minutes.",
+        body=f"Your 6-digit code is: {code}\n\nIt expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        code=code,
+        full_name=user.full_name,
     )
+    if not delivered:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to send verification email. Please try again.",
+        )
 
-    return {"message": "Code sent if account exists", "code": code}
+    return {
+        "message": f"A new 6-digit code has been sent to {email}. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        "email": email,
+        "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -548,15 +643,25 @@ async def me(current_user: User = Depends(get_current_user)):
 # ---------------------------------------------------------------------------
 
 @router.post("/forgot-password")
-async def forgot_password(body: ForgotPasswordBody, db: AsyncSession = Depends(get_db)):
+async def forgot_password(
+    body: ForgotPasswordBody,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
     import uuid as _uuid
 
-    email = body.email.lower().strip()
+    is_valid_email, email_or_err = await validate_email_address(body.email, check_mx=False)
+    if not is_valid_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=email_or_err,
+        )
+    email = email_or_err
     _msg = {"message": "If the account exists, a reset code was sent"}
 
     user = await _get_user_by_email(db, email)
     if user and user.is_verified:
-        # Rate-limit: 60s cooldown between send attempts
+        # Rate-limit: 5-minute cooldown between send attempts
         q = (
             select(VerificationCode)
             .where(
@@ -565,10 +670,15 @@ async def forgot_password(body: ForgotPasswordBody, db: AsyncSession = Depends(g
             )
             .order_by(VerificationCode.created_at.desc())
         )
-        last_code = (await db.execute(q)).scalar_one_or_none()
-        if last_code and _to_utc(last_code.created_at) > _now() - timedelta(seconds=60):
-            return _msg
+        last_code = (await db.execute(q)).scalars().first()
+        if last_code and _to_utc(last_code.created_at) > _now() - timedelta(seconds=_OTP_RESEND_COOLDOWN_SECONDS):
+            remaining = _OTP_RESEND_COOLDOWN_SECONDS - int((_now() - _to_utc(last_code.created_at)).total_seconds())
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"A reset code was already sent. Please wait {_format_wait_time(remaining)} before requesting a new code.",
+            )
 
+        await _invalidate_unused_codes(db, user.id, "reset_password")
         code = generate_code()
         code_hash = hash_code(code)
         vc = VerificationCode(
@@ -576,19 +686,70 @@ async def forgot_password(body: ForgotPasswordBody, db: AsyncSession = Depends(g
             user_id=user.id,
             code_hash=code_hash,
             purpose="reset_password",
-            expires_at=_now() + timedelta(minutes=10),
+            expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
         )
         db.add(vc)
         await db.commit()
 
-        await send_email(
+        delivered = await send_email(
             to=email,
-            subject="Password reset code",
-            body=f"Your password reset code is: {code}\n\nIt expires in 10 minutes.",
+            subject="Password reset code - Chat with PDF",
+            body=f"Your password reset code is: {code}\n\nIt expires in {_OTP_EXPIRE_MINUTES} minutes.",
+            code=code,
+            full_name=user.full_name,
         )
-        return {"message": "If the account exists, a reset code was sent", "code": code}
+        if not delivered:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Failed to send password reset email. Please try again.",
+            )
+        return {
+            "message": f"If the account exists, a 6-digit reset code was sent. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
+            "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
+        }
 
     return _msg
+
+
+# ---------------------------------------------------------------------------
+# GET /test-email (Email Diagnostic Endpoint, modeled after E:\Crud)
+# ---------------------------------------------------------------------------
+
+@router.get("/test-email")
+async def test_email(to: Optional[str] = None):
+    """
+    Safe email diagnostic endpoint (modeled after E:\\Crud\\Program.cs /api/test-email).
+    Allows testing Brevo, Resend, and SMTP delivery directly from Render or locally.
+    """
+    s = get_settings()
+    target_email = (to or s.brevo_sender_email or s.smtp_user or "bondhondas16@gmail.com").strip()
+    status_report = {
+        "target": target_email,
+        "gas_mail_configured": bool(s.gas_mail_url),
+        "brevo_configured": bool(s.brevo_api_key),
+        "brevo_sender_email": s.brevo_sender_email or "bondhondas16@gmail.com",
+        "resend_configured": bool(s.resend_api_key),
+        "smtp_configured": bool(s.smtp_user and s.smtp_password),
+        "smtp_user": s.smtp_user,
+    }
+
+    test_code = "123456"
+    test_subject = "Test Email Diagnostic - Chat with PDF"
+    test_body = f"This is a test verification email from Chat with PDF.\nYour test code is: {test_code}"
+
+    try:
+        delivered = await send_email(
+            to=target_email,
+            subject=test_subject,
+            body=test_body,
+            code=test_code,
+            full_name="Tester",
+        )
+        status_report["delivery_result"] = "Delivered successfully" if delivered else "Failed or logged to console simulator"
+    except Exception as exc:  # noqa: BLE001
+        status_report["delivery_result"] = f"Error: {exc}"
+
+    return status_report
 
 
 # ---------------------------------------------------------------------------
@@ -605,18 +766,26 @@ async def reset_password(body: ResetPasswordBody, db: AsyncSession = Depends(get
 
     vc = await _get_latest_verification_code(db, user.id, "reset_password")
     if not vc:
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Invalid reset code")
+
+    if _to_utc(vc.expires_at) <= _now():
+        vc.used = True
+        await db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Reset code has expired (valid for 5 minutes). Please request a new code.",
+        )
 
     vc.attempts += 1
 
     if vc.attempts > 5:
         vc.used = True
         await db.commit()
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Too many invalid attempts. Please request a new code.")
 
-    if vc.code_hash != hash_code(body.code):
+    if vc.code_hash != hash_code(body.code.strip()):
         await db.commit()
-        raise HTTPException(status_code=400, detail="Invalid code")
+        raise HTTPException(status_code=400, detail="Invalid reset code")
 
     # Correct — update password, mark code used, revoke all refresh tokens
     user.hashed_password = hash_password(body.new_password)
