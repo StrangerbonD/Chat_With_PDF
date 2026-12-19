@@ -1,7 +1,7 @@
 """
 Model Context Protocol (MCP) Server for Chat with PDF.
 
-Supports two standard transports with zero conflicting dependencies:
+Supports two standard transports:
 1. Streamable HTTP JSON-RPC 2.0 mounted on FastAPI:
    - GET  /mcp/info  (server metadata & tool catalog)
    - POST /mcp       (JSON-RPC 2.0 endpoint; Bearer JWT required for user data)
@@ -22,8 +22,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import run_pdf_agent
-from app.database import AsyncSessionLocal, Document, User, create_tables, engine, get_db
-from app.rag import embed_query, generate_answer
+from app.database import (
+    AsyncSessionLocal,
+    Document,
+    User,
+    create_tables,
+    engine,
+    get_db,
+)
+from app.rag import embed_query, extract_cited_pages, generate_answer
+from app.rate_limit import RateLimiter
 from app.security import decode_token
 from app.vector_store import (
     get_chunks_by_page_range,
@@ -34,9 +42,10 @@ from app.vector_store import (
 logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+MAX_MCP_BATCH_SIZE = 10
 SERVER_INFO = {
     "name": "chat-with-pdf-mcp",
-    "version": "1.0.0",
+    "version": "1.1.0",
 }
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -75,7 +84,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "read_pdf_pages",
-        "description": "Read extracted text from an inclusive page range of an uploaded PDF.",
+        "description": "Read extracted text from an inclusive page range (max 15 pages per call) of an uploaded PDF.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -146,6 +155,14 @@ MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
 ]
 
 
+def _safe_int(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(low, min(high, parsed))
+
+
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -208,17 +225,23 @@ async def _call_mcp_tool(
 
     if name == "search_pdf":
         doc_id = str(arguments.get("document_id", "")).strip()
-        query = str(arguments.get("query", "")).strip()
-        n_results = max(1, min(8, int(arguments.get("n_results", 5) or 5)))
+        query = str(arguments.get("query", "")).strip()[:2000]
+        n_results = _safe_int(arguments.get("n_results", 5), 5, 1, 8)
         if not doc_id or not query:
-            return _tool_text("Both 'document_id' and 'query' are required.", is_error=True)
+            return _tool_text(
+                "Both 'document_id' and 'query' are required.", is_error=True
+            )
 
         doc = await _get_user_doc(db, user.id, doc_id)
         if not doc:
-            return _tool_text(f"Document '{doc_id}' not found for user.", is_error=True)
+            return _tool_text(
+                f"Document '{doc_id}' not found for user.", is_error=True
+            )
 
         query_emb = await embed_query(query)
-        chunks = query_chunks(doc.id, user.id, query_emb, n_results=n_results)
+        chunks = await query_chunks(
+            db, doc.id, user.id, query_emb, n_results=n_results
+        )
         return _tool_text(
             {
                 "document_id": doc.id,
@@ -230,16 +253,26 @@ async def _call_mcp_tool(
 
     if name == "read_pdf_pages":
         doc_id = str(arguments.get("document_id", "")).strip()
-        start_page = max(1, int(arguments.get("start_page", 1) or 1))
-        end_page = max(start_page, int(arguments.get("end_page", start_page) or start_page))
         if not doc_id:
             return _tool_text("'document_id' is required.", is_error=True)
 
         doc = await _get_user_doc(db, user.id, doc_id)
         if not doc:
-            return _tool_text(f"Document '{doc_id}' not found for user.", is_error=True)
+            return _tool_text(
+                f"Document '{doc_id}' not found for user.", is_error=True
+            )
 
-        chunks = get_chunks_by_page_range(doc.id, user.id, start_page, end_page)
+        max_page = max(1, doc.total_pages or 1000)
+        start_page = _safe_int(arguments.get("start_page", 1), 1, 1, max_page)
+        end_page = _safe_int(
+            arguments.get("end_page", start_page),
+            start_page,
+            start_page,
+            min(max_page, start_page + 14),
+        )
+        chunks = await get_chunks_by_page_range(
+            db, doc.id, user.id, start_page, end_page, max_chunks=15
+        )
         return _tool_text(
             {
                 "document_id": doc.id,
@@ -252,18 +285,22 @@ async def _call_mcp_tool(
 
     if name == "ask_pdf":
         doc_id = str(arguments.get("document_id", "")).strip()
-        question = str(arguments.get("question", "")).strip()
+        question = str(arguments.get("question", "")).strip()[:4000]
         if not doc_id or not question:
-            return _tool_text("Both 'document_id' and 'question' are required.", is_error=True)
+            return _tool_text(
+                "Both 'document_id' and 'question' are required.", is_error=True
+            )
 
         doc = await _get_user_doc(db, user.id, doc_id)
         if not doc:
-            return _tool_text(f"Document '{doc_id}' not found for user.", is_error=True)
+            return _tool_text(
+                f"Document '{doc_id}' not found for user.", is_error=True
+            )
 
         query_emb = await embed_query(question)
-        chunks = query_chunks(doc.id, user.id, query_emb, n_results=5)
+        chunks = await query_chunks(db, doc.id, user.id, query_emb, n_results=5)
         answer = await generate_answer(question, chunks)
-        pages = sorted({c["page"] for c in chunks}) if chunks else []
+        pages = extract_cited_pages(answer, [int(c["page"]) for c in chunks])
         return _tool_text(
             {
                 "document_id": doc.id,
@@ -274,7 +311,7 @@ async def _call_mcp_tool(
         )
 
     if name == "agent_ask_pdf":
-        question = str(arguments.get("question", "")).strip()
+        question = str(arguments.get("question", "")).strip()[:4000]
         doc_id = arguments.get("document_id")
         if not question:
             return _tool_text("'question' is required.", is_error=True)
@@ -306,8 +343,9 @@ async def handle_mcp_request(
     if not isinstance(method, str):
         return _jsonrpc_error(req_id, -32600, "Missing or invalid method")
 
-    # Notifications (no id) require no response body
-    if method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
+    if method == "notifications/initialized" or (
+        req_id is None and method.startswith("notifications/")
+    ):
         return None
 
     if method == "ping":
@@ -318,7 +356,11 @@ async def handle_mcp_request(
         return _jsonrpc_result(
             req_id,
             {
-                "protocolVersion": client_version if isinstance(client_version, str) else MCP_PROTOCOL_VERSION,
+                "protocolVersion": (
+                    client_version
+                    if isinstance(client_version, str)
+                    else MCP_PROTOCOL_VERSION
+                ),
                 "capabilities": {
                     "tools": {"listChanged": False},
                     "resources": {"subscribe": False, "listChanged": False},
@@ -333,7 +375,6 @@ async def handle_mcp_request(
     if method == "resources/templates/list":
         return _jsonrpc_result(req_id, {"resourceTemplates": MCP_RESOURCE_TEMPLATES})
 
-    # Authenticated user required for data-accessing methods
     if user is None:
         return _jsonrpc_error(
             req_id,
@@ -349,9 +390,16 @@ async def handle_mcp_request(
         try:
             result = await _call_mcp_tool(tool_name, arguments, user=user, db=db)
             return _jsonrpc_result(req_id, result)
+        except HTTPException as exc:
+            return _jsonrpc_result(
+                req_id, _tool_text(f"Tool error ({exc.status_code}): {exc.detail}", is_error=True)
+            )
         except Exception as exc:  # noqa: BLE001
             logger.exception("MCP tool '%s' failed: %s", tool_name, exc)
-            return _jsonrpc_result(req_id, _tool_text(f"Tool execution error: {exc}", is_error=True))
+            return _jsonrpc_result(
+                req_id,
+                _tool_text("Internal tool execution error.", is_error=True),
+            )
 
     if method == "resources/list":
         res = await db.execute(
@@ -411,11 +459,13 @@ async def handle_mcp_request(
             )
 
         if uri.startswith("pdf://documents/"):
-            doc_id = uri[len("pdf://documents/"):].strip()
+            doc_id = uri[len("pdf://documents/") :].strip()
             doc = await _get_user_doc(db, user.id, doc_id)
             if not doc:
                 return _jsonrpc_error(req_id, -32002, f"Resource not found: {uri}")
-            chunks = get_document_overview_chunks(doc.id, user.id, max_chunks=8)
+            chunks = await get_document_overview_chunks(
+                db, doc.id, user.id, max_chunks=8
+            )
             data = {
                 "document_id": doc.id,
                 "filename": doc.filename,
@@ -462,7 +512,7 @@ async def _resolve_optional_user(
             return None
         res = await db.execute(select(User).where(User.id == user_id))
         user = res.scalar_one_or_none()
-        if user and user.is_active:
+        if user and user.is_active and user.is_verified:
             return user
     except HTTPException:
         return None
@@ -483,7 +533,10 @@ async def mcp_info():
     }
 
 
-@mcp_router.post("/mcp")
+@mcp_router.post(
+    "/mcp",
+    dependencies=[Depends(RateLimiter("mcp_http", max_requests=60, window_seconds=60))],
+)
 async def mcp_http_endpoint(
     request: Request,
     authorization: Optional[str] = Header(default=None),
@@ -498,6 +551,14 @@ async def mcp_http_endpoint(
     user = await _resolve_optional_user(authorization, db)
 
     if isinstance(body, list):
+        if not body:
+            return _jsonrpc_error(None, -32600, "Empty JSON-RPC batch")
+        if len(body) > MAX_MCP_BATCH_SIZE:
+            return _jsonrpc_error(
+                None,
+                -32600,
+                f"Batch exceeds maximum of {MAX_MCP_BATCH_SIZE} requests",
+            )
         responses = []
         for item in body:
             res = await handle_mcp_request(item, user=user, db=db)
@@ -517,16 +578,27 @@ async def mcp_http_endpoint(
 # Local stdio Transport: python -m app.mcp_server --email <user_email>
 # ---------------------------------------------------------------------------
 
+
 async def _resolve_stdio_user(email: Optional[str]) -> Optional[User]:
     async with AsyncSessionLocal() as session:
         if email:
             res = await session.execute(
-                select(User).where(User.email == email.strip().lower())
+                select(User).where(
+                    User.email == email.strip().lower(),
+                    User.is_active == True,  # noqa: E712
+                    User.is_verified == True,  # noqa: E712
+                )
             )
             return res.scalar_one_or_none()
-        # Default to first verified user if no --email specified
+
+        # Prefer a verified standard user before falling back to admin
         res = await session.execute(
-            select(User).where(User.is_active == True).order_by(User.created_at.asc())  # noqa: E712
+            select(User)
+            .where(
+                User.is_active == True,  # noqa: E712
+                User.is_verified == True,  # noqa: E712
+            )
+            .order_by((User.role == "admin").asc(), User.created_at.asc())
         )
         return res.scalars().first()
 
@@ -540,7 +612,7 @@ async def _run_stdio_loop(user_email: Optional[str]) -> None:
     await create_tables(engine)
     user = await _resolve_stdio_user(user_email)
     if not user:
-        sys.stderr.write("chat-with-pdf-mcp: no matching user found in database.\n")
+        sys.stderr.write("chat-with-pdf-mcp: no verified active user found in database.\n")
         sys.stderr.flush()
 
     loop = asyncio.get_running_loop()
@@ -560,7 +632,6 @@ async def _run_stdio_loop(user_email: Optional[str]) -> None:
             continue
 
         async with AsyncSessionLocal() as db:
-            # Refresh user lookup if needed
             active_user = user or await _resolve_stdio_user(user_email)
             resp = await handle_mcp_request(payload, user=active_user, db=db)
 
@@ -575,7 +646,7 @@ if __name__ == "__main__":
         "--email",
         type=str,
         default=None,
-        help="User email to scope local stdio PDF access (defaults to first active user).",
+        help="Verified user email to scope local stdio PDF access.",
     )
     args = parser.parse_args()
     asyncio.run(_run_stdio_loop(args.email))

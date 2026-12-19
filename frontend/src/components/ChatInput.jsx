@@ -1,7 +1,20 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
-export default function ChatInput({ onSend, disabled, sending }) {
+export default function ChatInput({
+  onSend,
+  disabled,
+  sending,
+  restoredDraft = '',
+  onDraftConsumed,
+}) {
   const [question, setQuestion] = useState('')
+
+  useEffect(() => {
+    if (restoredDraft) {
+      setQuestion(restoredDraft)
+      if (onDraftConsumed) onDraftConsumed()
+    }
+  }, [restoredDraft, onDraftConsumed])
 
   function handleSubmit(e) {
     e.preventDefault()
@@ -18,6 +31,8 @@ export default function ChatInput({ onSend, disabled, sending }) {
     >
       <input
         type="text"
+        aria-label="Ask a question about your PDF"
+        maxLength={4000}
         value={question}
         onChange={(e) => setQuestion(e.target.value)}
         placeholder={disabled ? 'Upload a PDF first' : 'Ask a question...'}

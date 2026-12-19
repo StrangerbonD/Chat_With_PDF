@@ -1,6 +1,9 @@
+import asyncio
 import hashlib
+import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 from uuid import uuid4
 
 import bcrypt
@@ -11,8 +14,9 @@ from app.config import get_settings
 
 
 # ---------------------------------------------------------------------------
-# Password helpers
+# Password helpers (sync + non-blocking async wrappers)
 # ---------------------------------------------------------------------------
+
 
 def _truncate(plain: str) -> bytes:
     """bcrypt silently truncates at 72 bytes; we do it explicitly."""
@@ -29,9 +33,36 @@ def verify_password(plain: str, hashed: str) -> bool:
     return bcrypt.checkpw(_truncate(plain), hashed.encode("utf-8"))
 
 
+async def hash_password_async(plain: str) -> str:
+    """Hash password off the asyncio event loop."""
+    return await asyncio.to_thread(hash_password, plain)
+
+
+async def verify_password_async(plain: str, hashed: str) -> bool:
+    """Verify password off the asyncio event loop."""
+    return await asyncio.to_thread(verify_password, plain, hashed)
+
+
+# Precomputed dummy bcrypt hash to equalize response timing on missing users
+_DUMMY_BCRYPT_HASH = bcrypt.hashpw(b"dummy-timing-equalizer-password", bcrypt.gensalt()).decode(
+    "utf-8"
+)
+
+
+async def verify_dummy_password_async(plain: str) -> None:
+    """Run dummy bcrypt check to mitigate timing-based email enumeration."""
+    await asyncio.to_thread(verify_password, plain, _DUMMY_BCRYPT_HASH)
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    """Constant-time string comparison for hashes and secrets."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 # ---------------------------------------------------------------------------
 # Verification-code helpers
 # ---------------------------------------------------------------------------
+
 
 def generate_code() -> str:
     """Return a random 6-digit string (zero-padded)."""
@@ -46,6 +77,7 @@ def hash_code(code: str) -> str:
 # ---------------------------------------------------------------------------
 # JWT helpers
 # ---------------------------------------------------------------------------
+
 
 def generate_token_id() -> str:
     return str(uuid4())
@@ -69,14 +101,21 @@ def create_access_token(user_id: str, role: str) -> str:
     return jwt.encode(payload, s.jwt_secret, algorithm="HS256")
 
 
-def create_refresh_token(user_id: str, role: str, jti: str | None = None) -> str:
+def create_refresh_token(
+    user_id: str,
+    role: str,
+    jti: Optional[str] = None,
+    family_id: Optional[str] = None,
+) -> str:
     s = _settings()
     now = datetime.now(timezone.utc)
+    token_jti = jti or str(uuid4())
     payload = {
         "sub": user_id,
         "role": role,
         "type": "refresh",
-        "jti": jti or str(uuid4()),
+        "jti": token_jti,
+        "fam": family_id or token_jti,
         "iat": now,
         "exp": now + timedelta(days=s.refresh_token_days),
     }

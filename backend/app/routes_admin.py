@@ -1,31 +1,50 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, update, delete
-from sqlalchemy.orm import selectinload
-from pydantic import BaseModel
-from typing import Optional
+from typing import Literal, Optional
 
-from app.database import get_db, User, Document, RefreshToken, VerificationCode
-from app.deps import require_admin, get_current_user
-from app.vector_store import delete_document_chunks
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.database import (
+    ChatMessage,
+    Document,
+    DocumentChunk,
+    RefreshToken,
+    User,
+    VerificationCode,
+    get_db,
+)
+from app.deps import require_admin
+from app.email import send_email
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
 # ── Pydantic schemas ────────────────────────────────────────────────────────
 
+
 class UserPatchBody(BaseModel):
     is_active: Optional[bool] = None
-    role: Optional[str] = None
+    role: Optional[Literal["user", "admin"]] = None
+
+
+class AdminTestEmailBody(BaseModel):
+    to: Optional[str] = None
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
+
 
 async def _doc_count_for(user_id: str, db: AsyncSession) -> int:
     result = await db.execute(
         select(func.count()).select_from(Document).where(Document.user_id == user_id)
     )
     return result.scalar_one()
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _user_dict(user: User, document_count: int) -> dict:
@@ -37,40 +56,49 @@ def _user_dict(user: User, document_count: int) -> dict:
         "is_active": user.is_active,
         "is_verified": user.is_verified,
         "created_at": user.created_at.isoformat() if user.created_at else None,
-        "document_count": document_count,
+        "document_count": int(document_count or 0),
     }
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
 
+
 @router.get("/users")
 async def list_users(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    search: str = Query(""),
+    search: str = Query("", max_length=120),
     db: AsyncSession = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    query = select(User)
-    if search:
-        pattern = f"%{search}%"
-        query = query.where(
-            User.email.ilike(pattern) | User.full_name.ilike(pattern)
+    filters = []
+    cleaned_search = search.strip()
+    if cleaned_search:
+        pattern = f"%{_escape_like(cleaned_search)}%"
+        filters.append(
+            User.email.ilike(pattern, escape="\\")
+            | User.full_name.ilike(pattern, escape="\\")
         )
 
-    # Total count
-    count_q = select(func.count()).select_from(query.subquery())
+    count_q = select(func.count()).select_from(User)
+    if filters:
+        count_q = count_q.where(*filters)
     total = (await db.execute(count_q)).scalar_one()
 
-    # Paginated results
     offset = (page - 1) * page_size
-    users = (await db.execute(query.offset(offset).limit(page_size))).scalars().all()
+    list_q = (
+        select(User, func.count(Document.id).label("doc_count"))
+        .outerjoin(Document, Document.user_id == User.id)
+        .group_by(User.id)
+        .order_by(User.created_at.desc())
+        .offset(offset)
+        .limit(page_size)
+    )
+    if filters:
+        list_q = list_q.where(*filters)
 
-    users_out = []
-    for u in users:
-        dc = await _doc_count_for(u.id, db)
-        users_out.append(_user_dict(u, dc))
-
+    rows = (await db.execute(list_q)).all()
+    users_out = [_user_dict(u, doc_count) for u, doc_count in rows]
     return {"total": total, "users": users_out}
 
 
@@ -80,7 +108,9 @@ async def get_user(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
     if not user:
         raise HTTPException(404, "User not found")
     dc = await _doc_count_for(user_id, db)
@@ -97,17 +127,21 @@ async def patch_user(
     if user_id == admin.id:
         raise HTTPException(400, "Cannot modify your own account")
 
-    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
     if not user:
         raise HTTPException(404, "User not found")
 
     if body.is_active is not None:
         user.is_active = body.is_active
-        # If deactivating, revoke all refresh tokens
         if not body.is_active:
             await db.execute(
                 update(RefreshToken)
-                .where(RefreshToken.user_id == user_id, RefreshToken.revoked == False)
+                .where(
+                    RefreshToken.user_id == user_id,
+                    RefreshToken.revoked == False,  # noqa: E712
+                )
                 .values(revoked=True)
             )
 
@@ -129,16 +163,14 @@ async def delete_user(
     if user_id == admin.id:
         raise HTTPException(400, "Cannot delete your own account")
 
-    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
     if not user:
         raise HTTPException(404, "User not found")
 
-    # Delete Chroma chunks for each document
-    docs = (await db.execute(select(Document).where(Document.user_id == user_id))).scalars().all()
-    for doc in docs:
-        delete_document_chunks(doc.id)
-
-    # Delete DB rows in dependency order
+    await db.execute(delete(ChatMessage).where(ChatMessage.user_id == user_id))
+    await db.execute(delete(DocumentChunk).where(DocumentChunk.user_id == user_id))
     await db.execute(delete(Document).where(Document.user_id == user_id))
     await db.execute(delete(RefreshToken).where(RefreshToken.user_id == user_id))
     await db.execute(delete(VerificationCode).where(VerificationCode.user_id == user_id))
@@ -153,16 +185,46 @@ async def get_stats(
 ):
     total_users = (await db.execute(select(func.count()).select_from(User))).scalar_one()
     verified_users = (
-        await db.execute(select(func.count()).select_from(User).where(User.is_verified == True))
+        await db.execute(
+            select(func.count()).select_from(User).where(User.is_verified == True)  # noqa: E712
+        )
     ).scalar_one()
     active_users = (
-        await db.execute(select(func.count()).select_from(User).where(User.is_active == True))
+        await db.execute(
+            select(func.count()).select_from(User).where(User.is_active == True)  # noqa: E712
+        )
     ).scalar_one()
-    total_documents = (await db.execute(select(func.count()).select_from(Document))).scalar_one()
+    total_documents = (
+        await db.execute(select(func.count()).select_from(Document))
+    ).scalar_one()
 
     return {
         "total_users": total_users,
         "verified_users": verified_users,
         "active_users": active_users,
         "total_documents": total_documents,
+    }
+
+
+@router.post("/test-email")
+async def admin_test_email(
+    body: AdminTestEmailBody,
+    admin: User = Depends(require_admin),
+):
+    """Admin-only email delivery diagnostic endpoint."""
+    s = get_settings()
+    target_email = (body.to or admin.email).strip()
+    delivered = await send_email(
+        to=target_email,
+        subject="Chat with PDF — Email Configuration Test",
+        body="This is an administrator diagnostic email verifying outbound email delivery.",
+        full_name=admin.full_name or "Administrator",
+    )
+    return {
+        "target": target_email,
+        "gas_mail_configured": bool(s.gas_mail_url),
+        "brevo_configured": bool(s.brevo_api_key),
+        "smtp_configured": bool(s.smtp_user and s.smtp_password),
+        "resend_configured": bool(s.resend_api_key),
+        "delivered": delivered,
     }

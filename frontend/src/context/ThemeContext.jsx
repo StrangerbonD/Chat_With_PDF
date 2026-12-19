@@ -2,10 +2,16 @@ import { createContext, useContext, useEffect, useState } from 'react'
 
 const ThemeContext = createContext(null)
 
-export function ThemeProvider({ children }) {
-  const [theme, setTheme] = useState(() => {
+function readSavedTheme() {
+  try {
     return localStorage.getItem('app_theme') || 'dark'
-  })
+  } catch {
+    return 'dark'
+  }
+}
+
+export function ThemeProvider({ children }) {
+  const [theme, setTheme] = useState(readSavedTheme)
 
   useEffect(() => {
     const root = document.documentElement
@@ -14,7 +20,11 @@ export function ThemeProvider({ children }) {
     } else {
       root.classList.remove('dark')
     }
-    localStorage.setItem('app_theme', theme)
+    try {
+      localStorage.setItem('app_theme', theme)
+    } catch {
+      // ignore storage errors in restricted modes
+    }
   }, [theme])
 
   function toggleTheme() {

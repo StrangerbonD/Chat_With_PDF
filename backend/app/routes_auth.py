@@ -6,40 +6,48 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import datetime, timezone, timedelta
-from typing import Optional
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.database import get_db, User, RefreshToken, VerificationCode
+from app.database import RefreshToken, User, VerificationCode, get_db
 from app.deps import get_current_user
 from app.email import send_email
 from app.email_validation import validate_email_address
+from app.rate_limit import RateLimiter
 from app.security import (
-    hash_password,
-    verify_password,
-    generate_code,
-    hash_code,
-    generate_token_id,
+    constant_time_equals,
     create_access_token,
     create_refresh_token,
     decode_token,
+    generate_code,
+    generate_token_id,
+    hash_code,
+    hash_password_async,
+    verify_dummy_password_async,
+    verify_password_async,
 )
 
 logger = logging.getLogger(__name__)
-settings = get_settings()
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-_PASSWORD_REGEX = r"^(?=.*[A-Za-z])(?=.*\d).+$"
+_PASSWORD_REGEX = re.compile(r"^(?=.*[A-Za-z])(?=.*\d).+$")
 _COOKIE_NAME = "refresh_token"
 _COOKIE_PATH = "/api/auth"
 _OTP_EXPIRE_MINUTES = 5
-_OTP_RESEND_COOLDOWN_SECONDS = _OTP_EXPIRE_MINUTES * 60
+_OTP_RESEND_COOLDOWN_SECONDS = 60
+_MAX_OTP_ATTEMPTS = 5
+_LOCKOUT_ATTEMPTS = 5
+_LOCKOUT_MINUTES = 15
+_REFRESH_GRACE_SECONDS = 15
 
 
 def _format_wait_time(seconds: int) -> str:
@@ -50,68 +58,74 @@ def _format_wait_time(seconds: int) -> str:
     return f"{rem}s"
 
 
+def _validate_password_strength(v: str) -> str:
+    if len(v) < 8:
+        raise ValueError("Password must be at least 8 characters")
+    if len(v.encode("utf-8")) > 72:
+        raise ValueError("Password cannot exceed 72 bytes")
+    if not _PASSWORD_REGEX.match(v):
+        raise ValueError("Password must contain at least one letter and one digit")
+    return v
+
+
 # ---------------------------------------------------------------------------
 # Request schemas
 # ---------------------------------------------------------------------------
 
+
 class RegisterBody(BaseModel):
-    email: str
+    email: str = Field(..., max_length=254)
     password: str
-    full_name: str
+    full_name: str = Field(..., min_length=1, max_length=120)
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Full name cannot be empty")
+        return cleaned
 
     @field_validator("password")
     @classmethod
     def validate_password(cls, v: str) -> str:
-        import re
-        if len(v) < 8:
-            raise ValueError("Password must be at least 8 characters")
-        if not re.match(_PASSWORD_REGEX, v):
-            raise ValueError(
-                "Password must contain at least one letter and one digit"
-            )
-        return v
+        return _validate_password_strength(v)
 
 
 class VerifyEmailBody(BaseModel):
     email: EmailStr
-    code: str
+    code: str = Field(..., min_length=6, max_length=10)
 
 
 class ResendCodeBody(BaseModel):
-    email: str
-    purpose: str = "verify_email"
+    email: str = Field(..., max_length=254)
+    purpose: Literal["verify_email", "reset_password"] = "verify_email"
 
 
 class LoginBody(BaseModel):
-    email: EmailStr
-    password: str
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=200)
 
 
 class ForgotPasswordBody(BaseModel):
-    email: str
+    email: str = Field(..., max_length=254)
 
 
 class ResetPasswordBody(BaseModel):
     email: EmailStr
-    code: str
+    code: str = Field(..., min_length=6, max_length=10)
     new_password: str
 
     @field_validator("new_password")
     @classmethod
     def validate_new_password(cls, v: str) -> str:
-        import re
-        if len(v) < 8:
-            raise ValueError("Password must be at least 8 characters")
-        if not re.match(_PASSWORD_REGEX, v):
-            raise ValueError(
-                "Password must contain at least one letter and one digit"
-            )
-        return v
+        return _validate_password_strength(v)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -127,13 +141,36 @@ def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _verify_cookie_origin(request: Request) -> None:
+    """
+    Defense-in-depth CSRF check for cookie-bearing state transitions
+    (/refresh, /logout). When a browser attaches an Origin header, ensure it
+    matches configured allowed_origins.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    normalized_origin = origin.strip().rstrip("/")
+    allowed = set(get_settings().allowed_origins)
+    # Also permit same-host requests (e.g. single-container or Vercel proxy)
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    if host:
+        allowed.add(f"{proto}://{host}".rstrip("/"))
+    if normalized_origin not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-origin cookie request denied.",
+        )
+
+
 def _set_refresh_cookie(response: Response, token: str, max_age: int) -> None:
     s = get_settings()
     response.set_cookie(
         key=_COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="none" if s.is_cookie_secure else "lax",
+        samesite=s.effective_cookie_samesite,
         secure=s.is_cookie_secure,
         path=_COOKIE_PATH,
         max_age=max_age,
@@ -146,14 +183,12 @@ def _clear_refresh_cookie(response: Response) -> None:
         key=_COOKIE_NAME,
         path=_COOKIE_PATH,
         httponly=True,
-        samesite="none" if s.is_cookie_secure else "lax",
+        samesite=s.effective_cookie_samesite,
         secure=s.is_cookie_secure,
     )
 
 
-async def _get_user_by_email(
-    db: AsyncSession, email: str
-) -> Optional[User]:
+async def _get_user_by_email(db: AsyncSession, email: str) -> Optional[User]:
     result = await db.execute(select(User).where(User.email == email))
     return result.scalar_one_or_none()
 
@@ -161,7 +196,6 @@ async def _get_user_by_email(
 async def _get_latest_verification_code(
     db: AsyncSession, user_id: str, purpose: str, include_used: bool = False
 ) -> Optional[VerificationCode]:
-    """Return the most-recent code for a user/purpose (caller checks expiry)."""
     q = select(VerificationCode).where(
         VerificationCode.user_id == user_id,
         VerificationCode.purpose == purpose,
@@ -191,18 +225,91 @@ async def _revoke_all_refresh_tokens(db: AsyncSession, user_id: str) -> None:
     await db.execute(
         update(RefreshToken)
         .where(RefreshToken.user_id == user_id, RefreshToken.revoked == False)  # noqa: E712
-        .values(revoked=True)
+        .values(revoked=True, revoked_at=_now())
     )
+
+
+async def _revoke_token_family(db: AsyncSession, family_id: str) -> None:
+    await db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.family_id == family_id, RefreshToken.revoked == False)  # noqa: E712
+        .values(revoked=True, revoked_at=_now())
+    )
+
+
+async def _consume_otp_code(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    purpose: str,
+    submitted_code: str,
+    invalid_msg: str,
+    expired_msg: str,
+) -> VerificationCode:
+    """
+    Validate an OTP atomically against race-condition brute-forcing.
+    """
+    vc = await _get_latest_verification_code(db, user_id, purpose)
+    if not vc:
+        raise HTTPException(status_code=400, detail=invalid_msg)
+
+    if _to_utc(vc.expires_at) <= _now():
+        vc.used = True
+        await db.commit()
+        raise HTTPException(status_code=400, detail=expired_msg)
+
+    # Atomic increment gated by `used == False` and `attempts < _MAX_OTP_ATTEMPTS`
+    inc_res = await db.execute(
+        update(VerificationCode)
+        .where(
+            VerificationCode.id == vc.id,
+            VerificationCode.used == False,  # noqa: E712
+            VerificationCode.attempts < _MAX_OTP_ATTEMPTS,
+        )
+        .values(attempts=VerificationCode.attempts + 1)
+    )
+    if not inc_res.rowcount:
+        await db.execute(
+            update(VerificationCode)
+            .where(VerificationCode.id == vc.id)
+            .values(used=True)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Too many invalid attempts. Please request a new code.",
+        )
+
+    await db.refresh(vc)
+
+    submitted_hash = hash_code(submitted_code.strip())
+    if not constant_time_equals(vc.code_hash, submitted_hash):
+        if vc.attempts >= _MAX_OTP_ATTEMPTS:
+            vc.used = True
+            await db.commit()
+            raise HTTPException(
+                status_code=400,
+                detail="Too many invalid attempts. Please request a new code.",
+            )
+        await db.commit()
+        raise HTTPException(status_code=400, detail=invalid_msg)
+
+    vc.used = True
+    return vc
 
 
 # ---------------------------------------------------------------------------
 # POST /register
 # ---------------------------------------------------------------------------
 
-@router.post("/register", status_code=status.HTTP_201_CREATED)
+
+@router.post(
+    "/register",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(RateLimiter("auth_register", max_requests=10, window_seconds=900))],
+)
 async def register(
     body: RegisterBody,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     is_valid_email, email_or_err = await validate_email_address(body.email, check_mx=True)
@@ -220,41 +327,42 @@ async def register(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A user with this email already exists. Please log in.",
             )
-        # User registered previously but has not verified their email yet.
-        # Enforce 5-minute cooldown before issuing another verification code.
+        # Existing unverified account: do NOT overwrite password from an
+        # unauthenticated caller (prevents pre-verification password planting).
+        # Enforce 60-second resend cooldown before sending a new verification OTP.
         active_code = await _get_latest_verification_code(db, existing.id, "verify_email")
-        if active_code and _to_utc(active_code.created_at) > _now() - timedelta(seconds=_OTP_RESEND_COOLDOWN_SECONDS):
+        if active_code and _to_utc(active_code.created_at) > _now() - timedelta(
+            seconds=_OTP_RESEND_COOLDOWN_SECONDS
+        ):
             elapsed = (_now() - _to_utc(active_code.created_at)).total_seconds()
-            remaining = int(_OTP_RESEND_COOLDOWN_SECONDS - elapsed)
-            if remaining > 0:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=f"A verification code was already sent to this email. Please verify using that code or wait {_format_wait_time(remaining)} to request a new one.",
-                )
-        existing.hashed_password = hash_password(body.password)
-        existing.full_name = body.full_name.strip()
+            remaining = max(1, int(_OTP_RESEND_COOLDOWN_SECONDS - elapsed))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"This email is already registered and awaiting verification. "
+                    f"Please enter the code sent to your inbox or wait {_format_wait_time(remaining)} to resend."
+                ),
+            )
         user = existing
     else:
-        import uuid as _uuid
+        hashed_pw = await hash_password_async(body.password)
         user = User(
-            id=str(_uuid.uuid4()),
+            id=str(uuid.uuid4()),
             email=email,
-            hashed_password=hash_password(body.password),
+            hashed_password=hashed_pw,
             full_name=body.full_name.strip(),
             is_verified=False,
         )
         db.add(user)
 
-    await db.flush()  # populate user.id before creating child rows
+    await db.flush()
 
-    import uuid as _uuid
     await _invalidate_unused_codes(db, user.id, "verify_email")
     code = generate_code()
-    code_hash = hash_code(code)
     verification = VerificationCode(
-        id=str(_uuid.uuid4()),
+        id=str(uuid.uuid4()),
         user_id=user.id,
-        code_hash=code_hash,
+        code_hash=hash_code(code),
         purpose="verify_email",
         expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
     )
@@ -278,6 +386,7 @@ async def register(
         "message": f"A 6-digit verification code has been sent to {email}. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
         "email": email,
         "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
+        "resend_cooldown_seconds": _OTP_RESEND_COOLDOWN_SECONDS,
     }
 
 
@@ -285,40 +394,28 @@ async def register(
 # POST /verify-email
 # ---------------------------------------------------------------------------
 
-@router.post("/verify-email")
+
+@router.post(
+    "/verify-email",
+    dependencies=[Depends(RateLimiter("auth_verify", max_requests=15, window_seconds=300))],
+)
 async def verify_email(body: VerifyEmailBody, db: AsyncSession = Depends(get_db)):
     email = body.email.lower().strip()
-
     user = await _get_user_by_email(db, email)
     if not user:
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
-    vc = await _get_latest_verification_code(db, user.id, "verify_email")
-    if not vc:
-        raise HTTPException(status_code=400, detail="Invalid verification code")
+    if user.is_verified:
+        return {"message": "Email verified"}
 
-    if _to_utc(vc.expires_at) <= _now():
-        vc.used = True
-        await db.commit()
-        raise HTTPException(
-            status_code=400,
-            detail="Verification code has expired (valid for 5 minutes). Please request a new code.",
-        )
-
-    # Increment attempt count first
-    vc.attempts += 1
-
-    if vc.attempts > 5:
-        vc.used = True
-        await db.commit()
-        raise HTTPException(status_code=400, detail="Too many invalid attempts. Please request a new code.")
-
-    if vc.code_hash != hash_code(body.code.strip()):
-        await db.commit()
-        raise HTTPException(status_code=400, detail="Invalid verification code")
-
-    # Correct code
-    vc.used = True
+    await _consume_otp_code(
+        db,
+        user_id=user.id,
+        purpose="verify_email",
+        submitted_code=body.code,
+        invalid_msg="Invalid verification code",
+        expired_msg="Verification code has expired (valid for 5 minutes). Please request a new code.",
+    )
     user.is_verified = True
     await db.commit()
 
@@ -329,14 +426,15 @@ async def verify_email(body: VerifyEmailBody, db: AsyncSession = Depends(get_db)
 # POST /resend-code
 # ---------------------------------------------------------------------------
 
-@router.post("/resend-code")
+
+@router.post(
+    "/resend-code",
+    dependencies=[Depends(RateLimiter("auth_resend", max_requests=10, window_seconds=300))],
+)
 async def resend_code(
     body: ResendCodeBody,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    import uuid as _uuid
-
     is_valid_email, email_or_err = await validate_email_address(body.email, check_mx=False)
     if not is_valid_email:
         raise HTTPException(
@@ -344,29 +442,32 @@ async def resend_code(
             detail=email_or_err,
         )
     email = email_or_err
-    _success_msg = {"message": "Code sent if account exists"}
+
+    uniform_response = {
+        "message": f"If an eligible account exists for {email}, a 6-digit code has been sent.",
+        "email": email,
+        "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
+        "resend_cooldown_seconds": _OTP_RESEND_COOLDOWN_SECONDS,
+    }
 
     user = await _get_user_by_email(db, email)
     if not user:
-        return _success_msg
+        return uniform_response
 
     if user.is_verified and body.purpose == "verify_email":
-        return {"message": "This email is already verified. You can log in directly."}
+        return uniform_response
 
-    # Check rate limit: last code for this purpose
-    q = (
-        select(VerificationCode)
-        .where(
-            VerificationCode.user_id == user.id,
-            VerificationCode.purpose == body.purpose,
-        )
-        .order_by(VerificationCode.created_at.desc())
+    last_code = await _get_latest_verification_code(
+        db, user.id, body.purpose, include_used=True
     )
-    result = await db.execute(q)
-    last_code = result.scalars().first()
-
-    if last_code and _to_utc(last_code.created_at) > _now() - timedelta(seconds=_OTP_RESEND_COOLDOWN_SECONDS):
-        remaining = _OTP_RESEND_COOLDOWN_SECONDS - int((_now() - _to_utc(last_code.created_at)).total_seconds())
+    if last_code and _to_utc(last_code.created_at) > _now() - timedelta(
+        seconds=_OTP_RESEND_COOLDOWN_SECONDS
+    ):
+        remaining = max(
+            1,
+            _OTP_RESEND_COOLDOWN_SECONDS
+            - int((_now() - _to_utc(last_code.created_at)).total_seconds()),
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Please wait {_format_wait_time(remaining)} before requesting a new code.",
@@ -374,11 +475,10 @@ async def resend_code(
 
     await _invalidate_unused_codes(db, user.id, body.purpose)
     code = generate_code()
-    code_hash = hash_code(code)
     vc = VerificationCode(
-        id=str(_uuid.uuid4()),
+        id=str(uuid.uuid4()),
         user_id=user.id,
-        code_hash=code_hash,
+        code_hash=hash_code(code),
         purpose=body.purpose,
         expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
     )
@@ -393,12 +493,10 @@ async def resend_code(
         "verify_email": "Thank you for registering with Chat with PDF.",
         "reset_password": "We received a request to reset your Chat with PDF password.",
     }
-    subject = subject_map.get(body.purpose, "Your Chat with PDF verification code")
-    email_body = body_map.get(body.purpose, "Please use the code below to continue with Chat with PDF.")
     delivered = await send_email(
         to=email,
-        subject=subject,
-        body=email_body,
+        subject=subject_map[body.purpose],
+        body=body_map[body.purpose],
         code=code,
         full_name=user.full_name,
     )
@@ -408,53 +506,56 @@ async def resend_code(
             detail="Failed to send verification email. Please try again.",
         )
 
-    return {
-        "message": f"A new 6-digit code has been sent to {email}. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
-        "email": email,
-        "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
-    }
+    return uniform_response
 
 
 # ---------------------------------------------------------------------------
 # POST /login
 # ---------------------------------------------------------------------------
 
-@router.post("/login")
+
+@router.post(
+    "/login",
+    dependencies=[Depends(RateLimiter("auth_login", max_requests=15, window_seconds=300))],
+)
 async def login(
     body: LoginBody,
     response: Response,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    import uuid as _uuid
-
+    s = get_settings()
     email = body.email.lower().strip()
-
     user = await _get_user_by_email(db, email)
 
-    # Brute-force protection: 5 failed attempts locks for 5 minutes
-    if user:
-        if (
-            user.failed_login_attempts >= 5
-            and user.last_failed_login
-            and _to_utc(user.last_failed_login) > _now() - timedelta(minutes=5)
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many failed attempts. Try again later.",
-            )
+    # Brute-force protection: 5 failed attempts locks for 15 minutes
+    if user and (
+        user.failed_login_attempts >= _LOCKOUT_ATTEMPTS
+        and user.last_failed_login
+        and _to_utc(user.last_failed_login) > _now() - timedelta(minutes=_LOCKOUT_MINUTES)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again in 15 minutes.",
+        )
 
-    if not user or not verify_password(body.password, user.hashed_password):
-        if user:
-            user.failed_login_attempts += 1
-            user.last_failed_login = _now()
-            await db.commit()
+    if not user:
+        await verify_dummy_password_async(body.password)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
 
-    # Reset failed attempts counter on success
+    password_ok = await verify_password_async(body.password, user.hashed_password)
+    if not password_ok:
+        user.failed_login_attempts += 1
+        user.last_failed_login = _now()
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
+
     if user.failed_login_attempts > 0:
         user.failed_login_attempts = 0
         user.last_failed_login = None
@@ -474,40 +575,43 @@ async def login(
 
     access_token = create_access_token(user.id, user.role)
     jti = generate_token_id()
-    refresh_token = create_refresh_token(user.id, user.role, jti=jti)
+    family_id = generate_token_id()
+    refresh_token = create_refresh_token(
+        user.id, user.role, jti=jti, family_id=family_id
+    )
 
-    token_hash = _sha256(refresh_token)
-    expires_at = _now() + timedelta(days=settings.refresh_token_days)
+    expires_at = _now() + timedelta(days=s.refresh_token_days)
     rt = RefreshToken(
-        id=str(_uuid.uuid4()),
+        id=str(uuid.uuid4()),
         jti=jti,
+        family_id=family_id,
         user_id=user.id,
-        token_hash=token_hash,
+        token_hash=_sha256(refresh_token),
         expires_at=expires_at,
         revoked=False,
     )
     db.add(rt)
     await db.commit()
 
-    max_age = settings.refresh_token_days * 24 * 3600
+    max_age = s.refresh_token_days * 24 * 3600
     _set_refresh_cookie(response, refresh_token, max_age)
 
-    # Send login alert email to the user
-    login_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    user_name = user.full_name or "User"
-    email_body = (
-        f"A new sign-in to your Chat with PDF account was recorded.\n"
-        f"Account: {user.email}\n"
-        f"Time: {login_time}\n"
-        f"If this was you, no action is needed. If you did not sign in, please reset your password."
-    )
-    background_tasks.add_task(
-        send_email,
-        to=user.email,
-        subject="New sign-in to your Chat with PDF account",
-        body=email_body,
-        full_name=user_name,
-    )
+    if s.send_login_alert_email:
+        login_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        user_name = user.full_name or "User"
+        email_body = (
+            f"A new sign-in to your Chat with PDF account was recorded.\n"
+            f"Account: {user.email}\n"
+            f"Time: {login_time}\n"
+            f"If this was you, no action is needed. If you did not sign in, please reset your password."
+        )
+        background_tasks.add_task(
+            send_email,
+            to=user.email,
+            subject="New sign-in to your Chat with PDF account",
+            body=email_body,
+            full_name=user_name,
+        )
 
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -516,36 +620,81 @@ async def login(
 # POST /refresh
 # ---------------------------------------------------------------------------
 
+
 @router.post("/refresh")
-async def refresh(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
-    import uuid as _uuid
+async def refresh(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    _verify_cookie_origin(request)
+    s = get_settings()
 
     raw_token = request.cookies.get(_COOKIE_NAME)
     if not raw_token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated"
+        )
 
     try:
         payload = decode_token(raw_token, expected_type="refresh")
     except HTTPException:
         _clear_refresh_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
+        )
 
     jti = payload.get("jti")
-    user_id = payload.get("sub")
-
-    # Look up the stored refresh token by jti
-    result = await db.execute(
-        select(RefreshToken).where(RefreshToken.jti == jti)
-    )
+    result = await db.execute(select(RefreshToken).where(RefreshToken.jti == jti))
     stored: Optional[RefreshToken] = result.scalar_one_or_none()
 
     if not stored:
         _clear_refresh_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session"
+        )
 
-    # Reuse detection: if already revoked, invalidate all sessions
+    if not constant_time_equals(_sha256(raw_token), stored.token_hash):
+        _clear_refresh_cookie(response)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session"
+        )
+
+    family_id = stored.family_id or stored.id
+
+    # Handle revoked token: distinguish legitimate concurrent multi-tab refresh
+    # (within _REFRESH_GRACE_SECONDS) from stolen refresh-token replay.
     if stored.revoked:
-        await _revoke_all_refresh_tokens(db, stored.user_id)
+        in_grace = (
+            stored.replaced_by_jti is not None
+            and stored.revoked_at is not None
+            and (_now() - _to_utc(stored.revoked_at))
+            <= timedelta(seconds=_REFRESH_GRACE_SECONDS)
+        )
+        if in_grace:
+            rep_res = await db.execute(
+                select(RefreshToken).where(RefreshToken.jti == stored.replaced_by_jti)
+            )
+            replacement = rep_res.scalar_one_or_none()
+            if (
+                replacement
+                and not replacement.revoked
+                and _to_utc(replacement.expires_at) > _now()
+            ):
+                u_res = await db.execute(
+                    select(User).where(User.id == stored.user_id)
+                )
+                grace_user = u_res.scalar_one_or_none()
+                if grace_user and grace_user.is_active and grace_user.is_verified:
+                    # Return a valid access token without clearing the newly rotated cookie
+                    return {
+                        "access_token": create_access_token(
+                            grace_user.id, grace_user.role
+                        ),
+                        "token_type": "bearer",
+                    }
+
+        await _revoke_token_family(db, family_id)
         await db.commit()
         _clear_refresh_cookie(response)
         raise HTTPException(
@@ -553,35 +702,35 @@ async def refresh(request: Request, response: Response, db: AsyncSession = Depen
             detail="Session invalidated",
         )
 
-    # Check expiry
     if _to_utc(stored.expires_at) < _now():
         _clear_refresh_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired"
+        )
 
-    # Verify token hash matches what's stored
-    if _sha256(raw_token) != stored.token_hash:
+    user_res = await db.execute(select(User).where(User.id == stored.user_id))
+    user: Optional[User] = user_res.scalar_one_or_none()
+    if not user or not user.is_active or not user.is_verified:
         _clear_refresh_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Account unavailable"
+        )
 
-    # Load user for role
-    result2 = await db.execute(select(User).where(User.id == stored.user_id))
-    user: Optional[User] = result2.scalar_one_or_none()
-    if not user or not user.is_active:
-        _clear_refresh_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account unavailable")
-
-    # Revoke old token
-    stored.revoked = True
-
-    # Issue new tokens
     new_jti = generate_token_id()
-    new_access_token = create_access_token(user.id, user.role)
-    new_refresh_token = create_refresh_token(user.id, user.role, jti=new_jti)
+    stored.revoked = True
+    stored.revoked_at = _now()
+    stored.replaced_by_jti = new_jti
 
-    new_expires_at = _now() + timedelta(days=settings.refresh_token_days)
+    new_access_token = create_access_token(user.id, user.role)
+    new_refresh_token = create_refresh_token(
+        user.id, user.role, jti=new_jti, family_id=family_id
+    )
+
+    new_expires_at = _now() + timedelta(days=s.refresh_token_days)
     new_rt = RefreshToken(
-        id=str(_uuid.uuid4()),
+        id=str(uuid.uuid4()),
         jti=new_jti,
+        family_id=family_id,
         user_id=user.id,
         token_hash=_sha256(new_refresh_token),
         expires_at=new_expires_at,
@@ -590,7 +739,7 @@ async def refresh(request: Request, response: Response, db: AsyncSession = Depen
     db.add(new_rt)
     await db.commit()
 
-    max_age = settings.refresh_token_days * 24 * 3600
+    max_age = s.refresh_token_days * 24 * 3600
     _set_refresh_cookie(response, new_refresh_token, max_age)
 
     return {"access_token": new_access_token, "token_type": "bearer"}
@@ -600,8 +749,14 @@ async def refresh(request: Request, response: Response, db: AsyncSession = Depen
 # POST /logout
 # ---------------------------------------------------------------------------
 
+
 @router.post("/logout")
-async def logout(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+async def logout(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    _verify_cookie_origin(request)
     raw_token = request.cookies.get(_COOKIE_NAME)
     if raw_token:
         try:
@@ -609,17 +764,14 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
             jti = payload.get("jti")
             if jti:
                 result = await db.execute(
-                    select(RefreshToken).where(
-                        RefreshToken.jti == jti,
-                        RefreshToken.revoked == False,  # noqa: E712
-                    )
+                    select(RefreshToken).where(RefreshToken.jti == jti)
                 )
                 stored = result.scalar_one_or_none()
                 if stored:
-                    stored.revoked = True
+                    await _revoke_token_family(db, stored.family_id or stored.id)
                     await db.commit()
-        except Exception:
-            pass  # always clear cookie and return 200
+        except Exception:  # noqa: BLE001
+            pass
 
     _clear_refresh_cookie(response)
     return {"message": "Logged out"}
@@ -628,6 +780,7 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
 # ---------------------------------------------------------------------------
 # GET /me
 # ---------------------------------------------------------------------------
+
 
 @router.get("/me")
 async def me(current_user: User = Depends(get_current_user)):
@@ -643,14 +796,15 @@ async def me(current_user: User = Depends(get_current_user)):
 # POST /forgot-password
 # ---------------------------------------------------------------------------
 
-@router.post("/forgot-password")
+
+@router.post(
+    "/forgot-password",
+    dependencies=[Depends(RateLimiter("auth_forgot", max_requests=10, window_seconds=300))],
+)
 async def forgot_password(
     body: ForgotPasswordBody,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    import uuid as _uuid
-
     is_valid_email, email_or_err = await validate_email_address(body.email, check_mx=False)
     if not is_valid_email:
         raise HTTPException(
@@ -658,139 +812,90 @@ async def forgot_password(
             detail=email_or_err,
         )
     email = email_or_err
-    _msg = {"message": "If the account exists, a reset code was sent"}
 
-    user = await _get_user_by_email(db, email)
-    if user and user.is_verified:
-        # Rate-limit: 5-minute cooldown between send attempts
-        q = (
-            select(VerificationCode)
-            .where(
-                VerificationCode.user_id == user.id,
-                VerificationCode.purpose == "reset_password",
-            )
-            .order_by(VerificationCode.created_at.desc())
-        )
-        last_code = (await db.execute(q)).scalars().first()
-        if last_code and _to_utc(last_code.created_at) > _now() - timedelta(seconds=_OTP_RESEND_COOLDOWN_SECONDS):
-            remaining = _OTP_RESEND_COOLDOWN_SECONDS - int((_now() - _to_utc(last_code.created_at)).total_seconds())
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"A reset code was already sent. Please wait {_format_wait_time(remaining)} before requesting a new code.",
-            )
-
-        await _invalidate_unused_codes(db, user.id, "reset_password")
-        code = generate_code()
-        code_hash = hash_code(code)
-        vc = VerificationCode(
-            id=str(_uuid.uuid4()),
-            user_id=user.id,
-            code_hash=code_hash,
-            purpose="reset_password",
-            expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
-        )
-        db.add(vc)
-        await db.commit()
-
-        delivered = await send_email(
-            to=email,
-            subject="Your Chat with PDF password reset code",
-            body="We received a request to reset your Chat with PDF password.",
-            code=code,
-            full_name=user.full_name,
-        )
-        if not delivered:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Failed to send password reset email. Please try again.",
-            )
-        return {
-            "message": f"If the account exists, a 6-digit reset code was sent. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
-            "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
-        }
-
-    return _msg
-
-
-# ---------------------------------------------------------------------------
-# GET /test-email (Email Diagnostic Endpoint, modeled after E:\Crud)
-# ---------------------------------------------------------------------------
-
-@router.get("/test-email")
-async def test_email(to: Optional[str] = None):
-    """
-    Safe email diagnostic endpoint (modeled after E:\\Crud\\Program.cs /api/test-email).
-    Allows testing Brevo, Resend, and SMTP delivery directly from Render or locally.
-    """
-    s = get_settings()
-    target_email = (to or s.brevo_sender_email or s.smtp_user or "bondhondas16@gmail.com").strip()
-    status_report = {
-        "target": target_email,
-        "gas_mail_configured": bool(s.gas_mail_url),
-        "brevo_configured": bool(s.brevo_api_key),
-        "brevo_sender_email": s.brevo_sender_email or "bondhondas16@gmail.com",
-        "resend_configured": bool(s.resend_api_key),
-        "smtp_configured": bool(s.smtp_user and s.smtp_password),
-        "smtp_user": s.smtp_user,
+    uniform_msg = {
+        "message": f"If an account exists for {email}, a 6-digit reset code was sent. It expires in {_OTP_EXPIRE_MINUTES} minutes.",
+        "expires_in_seconds": _OTP_EXPIRE_MINUTES * 60,
+        "resend_cooldown_seconds": _OTP_RESEND_COOLDOWN_SECONDS,
     }
 
-    test_code = "123456"
-    test_subject = "Your Chat with PDF verification code"
-    test_body = "Thank you for registering with Chat with PDF."
+    user = await _get_user_by_email(db, email)
+    if not user:
+        return uniform_msg
 
-    try:
-        delivered = await send_email(
-            to=target_email,
-            subject=test_subject,
-            body=test_body,
-            code=test_code,
-            full_name="Tester",
+    last_code = await _get_latest_verification_code(
+        db, user.id, "reset_password", include_used=True
+    )
+    if last_code and _to_utc(last_code.created_at) > _now() - timedelta(
+        seconds=_OTP_RESEND_COOLDOWN_SECONDS
+    ):
+        remaining = max(
+            1,
+            _OTP_RESEND_COOLDOWN_SECONDS
+            - int((_now() - _to_utc(last_code.created_at)).total_seconds()),
         )
-        status_report["delivery_result"] = "Delivered successfully" if delivered else "Failed or logged to console simulator"
-    except Exception as exc:  # noqa: BLE001
-        status_report["delivery_result"] = f"Error: {exc}"
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"A reset code was recently sent. Please wait {_format_wait_time(remaining)} before requesting another.",
+        )
 
-    return status_report
+    await _invalidate_unused_codes(db, user.id, "reset_password")
+    code = generate_code()
+    vc = VerificationCode(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        code_hash=hash_code(code),
+        purpose="reset_password",
+        expires_at=_now() + timedelta(minutes=_OTP_EXPIRE_MINUTES),
+    )
+    db.add(vc)
+    await db.commit()
+
+    delivered = await send_email(
+        to=email,
+        subject="Your Chat with PDF password reset code",
+        body="We received a request to reset your Chat with PDF password.",
+        code=code,
+        full_name=user.full_name,
+    )
+    if not delivered:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to send password reset email. Please try again.",
+        )
+
+    return uniform_msg
 
 
 # ---------------------------------------------------------------------------
 # POST /reset-password
 # ---------------------------------------------------------------------------
 
-@router.post("/reset-password")
+
+@router.post(
+    "/reset-password",
+    dependencies=[Depends(RateLimiter("auth_reset", max_requests=10, window_seconds=300))],
+)
 async def reset_password(body: ResetPasswordBody, db: AsyncSession = Depends(get_db)):
     email = body.email.lower().strip()
-
     user = await _get_user_by_email(db, email)
     if not user:
-        raise HTTPException(status_code=400, detail="Invalid code")
-
-    vc = await _get_latest_verification_code(db, user.id, "reset_password")
-    if not vc:
         raise HTTPException(status_code=400, detail="Invalid reset code")
 
-    if _to_utc(vc.expires_at) <= _now():
-        vc.used = True
-        await db.commit()
-        raise HTTPException(
-            status_code=400,
-            detail="Reset code has expired (valid for 5 minutes). Please request a new code.",
-        )
+    await _consume_otp_code(
+        db,
+        user_id=user.id,
+        purpose="reset_password",
+        submitted_code=body.code,
+        invalid_msg="Invalid reset code",
+        expired_msg="Reset code has expired (valid for 5 minutes). Please request a new code.",
+    )
 
-    vc.attempts += 1
-
-    if vc.attempts > 5:
-        vc.used = True
-        await db.commit()
-        raise HTTPException(status_code=400, detail="Too many invalid attempts. Please request a new code.")
-
-    if vc.code_hash != hash_code(body.code.strip()):
-        await db.commit()
-        raise HTTPException(status_code=400, detail="Invalid reset code")
-
-    # Correct — update password, mark code used, revoke all refresh tokens
-    user.hashed_password = hash_password(body.new_password)
-    vc.used = True
+    user.hashed_password = await hash_password_async(body.new_password)
+    # Proving ownership of the email reset OTP also verifies the email address
+    user.is_verified = True
+    user.failed_login_attempts = 0
+    user.last_failed_login = None
 
     await _revoke_all_refresh_tokens(db, user.id)
     await db.commit()

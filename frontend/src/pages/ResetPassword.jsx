@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { useNavigate, useLocation, Link } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import { useTheme } from '../context/ThemeContext'
 
@@ -14,30 +14,50 @@ export default function ResetPassword() {
   const navigate = useNavigate()
   const location = useLocation()
   const { theme, toggleTheme } = useTheme()
-  const [form, setForm] = useState(() => ({
-    email:
-      location.state?.email ||
-      (typeof window !== 'undefined' ? localStorage.getItem('pending_reset_email') || '' : ''),
-    code: '',
-    new_password: '',
-  }))
+  const [form, setForm] = useState(() => {
+    let savedEmail = location.state?.email || ''
+    if (!savedEmail && typeof window !== 'undefined') {
+      try {
+        savedEmail = localStorage.getItem('pending_reset_email') || ''
+      } catch {
+        savedEmail = ''
+      }
+    }
+    return {
+      email: savedEmail,
+      code: '',
+      new_password: '',
+    }
+  })
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [timeLeft, setTimeLeft] = useState(300)
+  const [timeLeft, setTimeLeft] = useState(null)
 
   useEffect(() => {
-    if (!form.email.trim() || typeof window === 'undefined') return
+    if (!form.email.trim() || typeof window === 'undefined') {
+      setTimeLeft(null)
+      return
+    }
     const normalized = form.email.trim().toLowerCase()
-    const stored = parseInt(localStorage.getItem(`reset_expires_at_${normalized}`) || '', 10)
-    if (!Number.isNaN(stored) && stored > 0) {
-      setTimeLeft(Math.max(0, Math.ceil((stored - Date.now()) / 1000)))
+    try {
+      const stored = parseInt(
+        localStorage.getItem(`reset_expires_at_${normalized}`) || '',
+        10
+      )
+      if (!Number.isNaN(stored) && stored > 0) {
+        setTimeLeft(Math.max(0, Math.ceil((stored - Date.now()) / 1000)))
+      } else {
+        setTimeLeft(null)
+      }
+    } catch {
+      setTimeLeft(null)
     }
   }, [form.email])
 
   useEffect(() => {
-    if (timeLeft <= 0) return
+    if (timeLeft === null || timeLeft <= 0) return
     const timer = setInterval(() => {
-      setTimeLeft((prev) => (prev <= 1 ? 0 : prev - 1))
+      setTimeLeft((prev) => (prev === null || prev <= 1 ? 0 : prev - 1))
     }, 1000)
     return () => clearInterval(timer)
   }, [timeLeft])
@@ -69,14 +89,18 @@ export default function ResetPassword() {
         new_password: form.new_password,
       })
       if (typeof window !== 'undefined') {
-        localStorage.removeItem('pending_reset_email')
-        localStorage.removeItem('pending_reset_code')
-        localStorage.removeItem(`reset_expires_at_${normalizedEmail}`)
+        try {
+          localStorage.removeItem('pending_reset_email')
+          localStorage.removeItem(`reset_expires_at_${normalizedEmail}`)
+        } catch {
+          // ignore
+        }
       }
       navigate('/login', {
         state: {
           email: normalizedEmail,
-          message: 'Password reset successful. Please log in with your new password.',
+          message:
+            'Password reset successful. Please log in with your new password.',
         },
       })
     } catch (err) {
@@ -90,7 +114,9 @@ export default function ResetPassword() {
     <div className="min-h-screen bg-white dark:bg-black text-gray-900 dark:text-zinc-100 flex items-center justify-center p-4 transition-colors">
       <div className="w-full max-w-sm border border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-6">
         <div className="flex items-center justify-between mb-4">
-          <h1 className="text-lg font-semibold text-gray-900 dark:text-white">Reset Password</h1>
+          <h1 className="text-lg font-semibold text-gray-900 dark:text-white">
+            Reset Password
+          </h1>
           <button
             type="button"
             onClick={toggleTheme}
@@ -100,18 +126,32 @@ export default function ResetPassword() {
           </button>
         </div>
 
-        <p className={`text-xs mb-3 font-medium ${timeLeft > 0 ? 'text-blue-600 dark:text-blue-400' : 'text-red-600 dark:text-red-400'}`}>
-          {timeLeft > 0
-            ? `Reset code valid for: ${formatTimer(timeLeft)}`
-            : 'Code may have expired (5 minutes passed). Request a new code if needed.'}
-        </p>
+        {timeLeft !== null && (
+          <p
+            className={`text-xs mb-3 font-medium ${
+              timeLeft > 0
+                ? 'text-blue-600 dark:text-blue-400'
+                : 'text-red-600 dark:text-red-400'
+            }`}
+          >
+            {timeLeft > 0
+              ? `Reset code valid for: ${formatTimer(timeLeft)}`
+              : 'Code expired (5 minutes passed). Request a new code if needed.'}
+          </p>
+        )}
 
-        {error && <p className="text-red-600 dark:text-red-400 text-sm mb-3">{error}</p>}
+        {error && (
+          <p role="alert" className="text-red-600 dark:text-red-400 text-sm mb-3">
+            {error}
+          </p>
+        )}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-3">
           <input
             name="email"
             type="email"
+            aria-label="Email address"
+            autoComplete="email"
             placeholder="Email"
             value={form.email}
             onChange={handleChange}
@@ -122,6 +162,8 @@ export default function ResetPassword() {
             name="code"
             type="text"
             inputMode="numeric"
+            aria-label="6-digit reset code"
+            autoComplete="one-time-code"
             placeholder="Enter 6-digit code from email"
             value={form.code}
             onChange={handleChange}
@@ -132,6 +174,8 @@ export default function ResetPassword() {
           <input
             name="new_password"
             type="password"
+            aria-label="New password"
+            autoComplete="new-password"
             placeholder="New password (min 8 chars, letter + number)"
             value={form.new_password}
             onChange={handleChange}
@@ -148,7 +192,10 @@ export default function ResetPassword() {
         </form>
 
         <div className="flex gap-3 mt-4 text-sm">
-          <Link to="/forgot-password" className="text-blue-600 dark:text-blue-400">
+          <Link
+            to="/forgot-password"
+            className="text-blue-600 dark:text-blue-400"
+          >
             Request new code
           </Link>
           <Link to="/login" className="text-blue-600 dark:text-blue-400">

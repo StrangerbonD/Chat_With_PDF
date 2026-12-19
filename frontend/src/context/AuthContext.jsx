@@ -1,54 +1,83 @@
-import { createContext, useContext, useEffect, useState } from 'react'
-import api, { setAccessToken, getAccessToken } from '../services/api'
+import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import api, {
+  clearClientAuthStorage,
+  getAccessToken,
+  refreshAccessToken,
+  setAccessToken,
+  subscribeAccessToken,
+} from '../services/api'
 
 const AuthContext = createContext(null)
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null)
+  const [token, setToken] = useState(() => getAccessToken())
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
+    return subscribeAccessToken((updated) => {
+      setToken(updated)
+    })
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
     async function init() {
       try {
-        const refreshRes = await api.post('/api/auth/refresh')
-        const token = refreshRes.data.access_token
-        setAccessToken(token)
+        await refreshAccessToken()
         const meRes = await api.get('/api/auth/me')
-        setUser(meRes.data)
+        if (!cancelled) {
+          setUser(meRes.data)
+        }
       } catch {
-        setUser(null)
+        if (!cancelled) {
+          setAccessToken(null)
+          setUser(null)
+        }
       } finally {
-        setLoading(false)
+        if (!cancelled) {
+          setLoading(false)
+        }
       }
     }
+
     init()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const logout = useCallback(async () => {
+    try {
+      await api.post('/api/auth/logout')
+    } catch {
+      // ignore network/logout errors
+    }
+    clearClientAuthStorage()
+    setAccessToken(null)
+    setUser(null)
   }, [])
 
   useEffect(() => {
     function handleAuthLogout() {
-      logout()
+      clearClientAuthStorage()
+      setAccessToken(null)
+      setUser(null)
     }
     window.addEventListener('auth:logout', handleAuthLogout)
     return () => window.removeEventListener('auth:logout', handleAuthLogout)
   }, [])
 
-  function login(token, userData) {
-    setAccessToken(token)
+  const login = useCallback((newToken, userData) => {
+    setAccessToken(newToken)
     setUser(userData)
-  }
-
-  async function logout() {
-    try {
-      await api.post('/api/auth/logout')
-    } catch {
-      // ignore
-    }
-    setAccessToken(null)
-    setUser(null)
-  }
+  }, [])
 
   return (
-    <AuthContext.Provider value={{ user, accessToken: getAccessToken(), loading, login, logout }}>
+    <AuthContext.Provider
+      value={{ user, accessToken: token, loading, login, logout }}
+    >
       {children}
     </AuthContext.Provider>
   )

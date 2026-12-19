@@ -1,4 +1,7 @@
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
+
+const MAX_FILE_MB = 20
+const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 
 export default function PdfUploader({
   document,
@@ -10,14 +13,27 @@ export default function PdfUploader({
   onDelete,
 }) {
   const fileInputRef = useRef(null)
+  const [localError, setLocalError] = useState('')
 
   function handleFileChange(e) {
     const file = e.target.files?.[0]
-    if (file) {
-      onUpload(file)
-    }
     e.target.value = ''
+    if (!file) return
+
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+      setLocalError('Only PDF files (.pdf) are allowed.')
+      return
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setLocalError(`File exceeds maximum size of ${MAX_FILE_MB} MB.`)
+      return
+    }
+
+    setLocalError('')
+    onUpload(file)
   }
+
+  const displayError = localError || error
 
   return (
     <div className="flex flex-col gap-3 h-full">
@@ -35,12 +51,17 @@ export default function PdfUploader({
         )}
       </div>
 
-      {error && <p className="text-red-600 dark:text-red-400 text-xs">{error}</p>}
+      {displayError && (
+        <p role="alert" className="text-red-600 dark:text-red-400 text-xs">
+          {displayError}
+        </p>
+      )}
 
       <input
         ref={fileInputRef}
         type="file"
-        accept="application/pdf"
+        accept="application/pdf,.pdf"
+        aria-label="Select PDF file to upload"
         className="hidden"
         onChange={handleFileChange}
       />
@@ -58,7 +79,8 @@ export default function PdfUploader({
         <button
           type="button"
           onClick={onDelete}
-          className="border border-gray-300 dark:border-zinc-800 px-3 py-1.5 text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+          disabled={uploading}
+          className="border border-gray-300 dark:border-zinc-800 px-3 py-1.5 text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
         >
           Delete Active
         </button>

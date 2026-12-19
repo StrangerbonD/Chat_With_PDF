@@ -1,380 +1,148 @@
 # Chat with PDF
 
-A production-grade Document Q&A application powered by Google Gemini RAG (Retrieval-Augmented Generation) and FastAPI with JWT authentication and an Admin management panel.
+A production-grade Document Q&A and AI Research Agent application powered by Google Gemini RAG, FastAPI, PostgreSQL/SQLite vector storage, JWT authentication, Model Context Protocol (MCP), and an Admin management panel.
 
 ---
 
 ## Overview
 
-Chat with PDF allows users to upload documents in PDF format and ask questions in natural English. Answers are grounded exclusively in the uploaded document context using Google Gemini embeddings and LLM reasoning, returning exact source page citations for every response.
+Chat with PDF allows users to upload English PDF documents and ask multi-turn questions. Answers are grounded strictly in the uploaded document context using Google Gemini embeddings and LLM reasoning, returning verified source page citations and persisted conversation histories per document.
 
 Key characteristics:
-- English-only processing: Document text extraction, vector embeddings, context generation, and assistant responses are strictly in English.
-- No hallucinations: If requested information is absent from the uploaded document, the system explicitly reports that the document contains insufficient information.
-- Multi-tenant isolation: Documents, vector embeddings, and chat histories are isolated by user ID at database and vector-store levels.
-- Minimal UI design: Pure text and clean contrast interface with dark black and light theme toggle. Zero icon fonts or icon graphics in application UI.
+- **English-only grounded Q&A**: If requested information is absent from the uploaded document, the assistant explicitly states that the document contains insufficient information without hallucinating.
+- **Multi-turn persisted conversations**: Conversations are stored per `(user_id, document_id)` in the database and passed as recent context for follow-up questions.
+- **Multi-tenant isolation**: Documents, vector chunks, and chat histories are strictly isolated by `user_id` at the SQL query and foreign-key levels.
+- **Cloud-persistent & lightweight**: Stores L2-normalized `float32` vector embeddings atomically inside the relational database (`PostgreSQL` on Neon/Supabase in production or `SQLite` in local development), eliminating ephemeral disk data loss and ~450 MB of ChromaDB RAM overhead on free cloud tiers.
+- **Minimal UI design**: Clean dark/light typography interface with zero icon clutter and safe Markdown formatting.
 
 ---
 
 ## Tech Stack
 
 ### Frontend
-- Framework: React 18 with Vite
-- Styling: Tailwind CSS v4 (Pure Dark Black and Light mode support)
-- HTTP Client: Axios with automatic request queuing and token refresh interceptors
-- Routing: React Router DOM v7 (Public, Protected, and Admin routes)
+- **Framework**: React 18 + Vite 6
+- **Styling**: Tailwind CSS v4 (Pure Dark Black & Light mode toggle)
+- **HTTP Client**: Axios with singleton refresh-token deduplication, Bearer injection, and optional direct large-file upload routing
+- **Routing**: React Router DOM v7 (Public, Protected, and Admin routes)
 
 ### Backend
-- Framework: FastAPI (Python 3.11+)
-- Data Validation: Pydantic v2 and Pydantic Settings
-- Database: SQLAlchemy 2.0 (asyncio) with SQLite (WAL mode enabled)
-- Authentication: PyJWT (HS256) access tokens and HTTP-only rotating refresh tokens
-- Password Security: bcrypt (explicit 72-byte truncation safe)
-- Email / OTP: aiosmtplib with STARTTLS and dev simulator fallback
+- **Framework**: FastAPI (Python 3.10+)
+- **Database & Vector Store**: SQLAlchemy 2.0 (`asyncio`) supporting **PostgreSQL (`asyncpg`)** for Neon/Supabase cloud persistence and **SQLite (`aiosqlite`, WAL + FK cascade)** for local development
+- **Authentication**: PyJWT (`HS256`) in-memory access tokens + HTTP-only rotating refresh tokens with token-family tracking, 15s concurrent-tab grace window, and CSRF `Origin` verification
+- **Security**: Non-blocking `asyncio.to_thread` `bcrypt` hashing, constant-time timing equalization, atomic OTP attempt limits, and sliding-window IP rate limiting
+- **Email / OTP**: Multi-provider HTTPS/SMTP delivery (Google Apps Script, Brevo API, STARTTLS SMTP, Resend API, plus local dev console simulator) with RFC 5321 MX/A/AAAA validation
 
-### AI & Retrieval (RAG)
-- Document Processing: PyMuPDF (fitz) with secure temporary file handling and page tracking
-- Vector Store: ChromaDB (PersistentClient, cosine distance metric)
-- Embeddings: Google Gemini gemini-embedding-001 (batching and exponential backoff retry)
-- LLM Answering: Google Gemini gemini-3.5-flash-lite (fast inference, fallback to gemini-3.8-flash)
-
----
-
-## Project Structure
-
-```
-chat-with-pdf/
-|-- docker-compose.yml
-|-- README.md
-|-- .gitignore
-|-- backend/
-|   |-- Dockerfile
-|   |-- .dockerignore
-|   |-- .env.example
-|   |-- requirements.txt
-|   \-- app/
-|       |-- __init__.py
-|       |-- main.py            # FastAPI entry point, CORS, startup validation, lifespan
-|       |-- config.py          # Pydantic Settings and environment configuration
-|       |-- database.py        # Async SQLAlchemy engine, models, WAL pragmas
-|       |-- deps.py            # Dependency injection: get_current_user, require_admin
-|       |-- security.py        # bcrypt hashing, JWT issuance and verification, OTP generator
-|       |-- email.py           # aiosmtplib async STARTTLS sender and dev simulator
-|       |-- pdf_processor.py   # PyMuPDF parser, chunker (~3000 chars / 500 overlap)
-|       |-- rag.py             # Gemini embeddings and grounded generation
-|       |-- vector_store.py    # ChromaDB persistent collection and scoped queries
-|       |-- routes.py          # Health, PDF upload/delete, RAG chat endpoints
-|       |-- routes_auth.py     # Register, verify-email, login, refresh, logout, password reset
-|       \-- routes_admin.py    # User listing, pagination, roles, stats, cascade deletion
-\-- frontend/
-    |-- Dockerfile
-    |-- nginx.conf
-    |-- .dockerignore
-    |-- index.html
-    |-- package.json
-    |-- vite.config.js
-    |-- .env.example
-    |-- public/
-    |   \-- favicon.svg
-    \-- src/
-        |-- main.jsx
-        |-- App.jsx
-        |-- index.css
-        |-- components/
-        |   |-- ChatInput.jsx
-        |   |-- ChatWindow.jsx
-        |   |-- PdfUploader.jsx
-        |   \-- ProtectedRoute.jsx
-        |-- context/
-        |   |-- AuthContext.jsx
-        |   \-- ThemeContext.jsx
-        |-- pages/
-        |   |-- Landing.jsx
-        |   |-- Login.jsx
-        |   |-- Register.jsx
-        |   |-- VerifyEmail.jsx
-        |   |-- ForgotPassword.jsx
-        |   |-- ResetPassword.jsx
-        |   |-- Chat.jsx
-        |   \-- Admin.jsx
-        \-- services/
-            \-- api.js
-```
-
----
-
-## Environment Configuration
-
-### Backend (.env)
-
-Create `backend/.env` based on `backend/.env.example`:
-
-| Key | Description | Default / Example |
-|---|---|---|
-| GEMINI_API_KEY | Google AI Studio API key | Required |
-| JWT_SECRET | 32+ character random secret string | Required |
-| ENVIRONMENT | Application environment | development / production |
-| ACCESS_TOKEN_MINUTES | Access token lifespan | 15 |
-| REFRESH_TOKEN_DAYS | Refresh token validity | 7 |
-| DATABASE_URL | Async database connection string | sqlite+aiosqlite:///./chat_pdf.db |
-| CHROMA_PATH | Persistent directory for ChromaDB | ./chroma_data |
-| FRONTEND_ORIGIN | Allowed CORS origins (comma-separated) | http://localhost:5173 |
-| COOKIE_SECURE | Secure flag for refresh cookie | false (true in production HTTPS) |
-| SMTP_HOST | Outgoing SMTP host | smtp.mailtrap.io |
-| SMTP_PORT | Outgoing SMTP port | 587 |
-| SMTP_USER | SMTP username | Optional in local dev |
-| SMTP_PASSWORD | SMTP password or app password | Optional in local dev |
-| SMTP_FROM | Default sender email address | noreply@chatpdf.local |
-| ADMIN_EMAIL | Seed administrator email | admin@example.com |
-| ADMIN_PASSWORD | Seed administrator password | Admin123456 |
-| MAX_FILE_MB | Maximum allowed PDF size in MB | 20 |
-| MAX_PAGES | Maximum allowed pages per document | 200 |
-
-### Frontend (.env)
-
-Create `frontend/.env` based on `frontend/.env.example`:
-
-| Key | Description | Default / Example |
-|---|---|---|
-| VITE_API_URL | Backend base URL | http://localhost:8000 |
+### AI, Agent & MCP
+- **PDF Processing**: PyMuPDF (`fitz`) in-memory stream parser with encrypted/corrupted PDF guards and paragraph/sentence/cross-page aware chunking
+- **Embeddings**: Google Gemini `gemini-embedding-001` (batched with exponential backoff)
+- **Generation & Agent**: Google Gemini `gemini-3.5-flash-lite` (fallback to `gemini-3.8-flash`) with multi-step function calling (`list_user_documents`, `search_document`, `read_page_range`, `get_document_overview`, `send_summary_email`)
+- **MCP Server**: Streamable HTTP (`POST /mcp`, `GET /mcp/info`) and local `stdio` (`python -m app.mcp_server`)
 
 ---
 
 ## Local Development Setup
 
-### 1. Backend Setup
+### 1. Backend
 
 ```bash
 cd backend
-
-# Create virtual environment
 python -m venv venv
 
-# Activate virtual environment
 # Windows:
 .\venv\Scripts\activate
-# Linux/macOS:
+# macOS / Linux:
 # source venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
-
-# Configure environment variables
 cp .env.example .env
-# Edit .env and enter your GEMINI_API_KEY and JWT_SECRET
+# Edit backend/.env and set GEMINI_API_KEY and a 32+ char JWT_SECRET
 
-# Start backend server
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-The backend API will be available at:
-- API Root: http://localhost:8000
-- Swagger Documentation: http://localhost:8000/docs
-- Health Check: http://localhost:8000/api/health
-
-### 2. Frontend Setup
+### 2. Frontend
 
 ```bash
 cd frontend
-
-# Install dependencies
 npm install
-
-# Configure environment variables
 cp .env.example .env
-
-# Start development server
 npm run dev
 ```
 
-The web client will be available at:
-- Web App: http://localhost:5173
+Open `http://localhost:5173`.
+
+### 3. Run Automated Tests
+
+```bash
+cd backend
+python -m unittest discover -s tests -v
+```
 
 ---
 
-## Production Deployment
+## Free (\$0) Production Deployment: Vercel + Render + Neon/Supabase
 
-### Option A: Docker Compose (Recommended)
+### Step 1 - Free Persistent PostgreSQL Database (Neon.tech or Supabase)
+1. Create a free project on **Neon.tech** or **Supabase** (no credit card required).
+2. Copy the PostgreSQL connection string (e.g. `postgresql://user:pass@ep-xyz.aws.neon.tech/neondb?sslmode=require`).
+   - `database.py` automatically normalizes `postgres://` and `postgresql://` URLs to `postgresql+asyncpg://`, configures SSL, enables `pool_pre_ping`, and disables prepared-statement caching for Supabase/Neon connection poolers.
 
-1. Ensure Docker and Docker Compose are installed on your host.
-2. In `backend/.env`, set your `GEMINI_API_KEY`, strong `JWT_SECRET`, and SMTP details.
-3. In `docker-compose.yml`, verify ports and domain configurations.
-4. Run the stack:
+### Step 2 - Backend on Render Free
+1. Create a **Free Web Service** on Render pointing to `chat-with-pdf/backend`.
+   - **Build Command**: `pip install -r requirements.txt`
+   - **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+2. Set Environment Variables on Render:
+   - `ENVIRONMENT=production`
+   - `GEMINI_API_KEY=<your-gemini-key>`
+   - `JWT_SECRET=<random-64-char-secret>`
+   - `DATABASE_URL=<your-neon-or-supabase-postgres-url>`
+   - `FRONTEND_ORIGIN=https://<your-vercel-app>.vercel.app`
+   - `BREVO_API_KEY` / `GAS_MAIL_URL` / `SMTP_*` (your preferred email provider)
+   - `ADMIN_EMAIL` & `ADMIN_PASSWORD`
+
+### Step 3 - Frontend on Vercel Free (First-Party Cookie Mode + 20 MB Uploads)
+1. Import `chat-with-pdf/frontend` into Vercel.
+2. To make auth cookies **first-party** on `*.vercel.app` (so Safari, iOS, Firefox, and Brave never block cross-site refresh cookies), add a proxy rule at the top of `frontend/vercel.json` `rewrites`:
+   ```json
+   {
+     "rewrites": [
+       {
+         "source": "/api/:path*",
+         "destination": "https://<your-render-service>.onrender.com/api/:path*"
+       },
+       {
+         "source": "/((?!api/|mcp/).*)",
+         "destination": "/index.html"
+       }
+     ]
+   }
+   ```
+3. In Vercel Environment Variables, set:
+   - `VITE_API_URL=` *(empty string - uses same-origin `/api/*` rewrite)*
+   - `VITE_DIRECT_API_URL=https://<your-render-service>.onrender.com` *(sends PDF uploads directly to Render with Bearer auth, bypassing Vercel Free's 4.5 MB proxy body limit so full 20 MB PDFs work)*
+   - *(Alternatively, if you skip the `vercel.json` `/api/*` rewrite, set `VITE_API_URL=https://<your-render-service>.onrender.com`.)*
+
+---
+
+## Docker Compose Deployment (VPS / Self-Hosted)
 
 ```bash
+cp backend/.env.example backend/.env
+# Edit backend/.env with GEMINI_API_KEY, 32+ char JWT_SECRET, and FRONTEND_ORIGIN=https://yourdomain.com
+# (For local plain-HTTP testing on http://localhost, set ALLOW_INSECURE_COOKIES=true)
+
 docker compose up -d --build
 ```
 
-To view logs:
-```bash
-docker compose logs -f
-```
-
-To stop containers:
-```bash
-docker compose down
-```
-
-### Option B: Linux VPS / Systemd + Nginx
-
-#### 1. Backend Deployment
-
-Create a systemd service file at `/etc/systemd/system/chatpdf-backend.service`:
-
-```ini
-[Unit]
-Description=Chat with PDF Backend Service
-After=network.target
-
-[Service]
-User=www-data
-Group=www-data
-WorkingDirectory=/var/www/chat-with-pdf/backend
-EnvironmentFile=/var/www/chat-with-pdf/backend/.env
-ExecStart=/var/www/chat-with-pdf/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 2
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start the service:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable chatpdf-backend
-sudo systemctl start chatpdf-backend
-```
-
-#### 2. Frontend Deployment
-
-Build the production assets:
-```bash
-cd frontend
-npm install
-npm run build
-```
-
-Copy the generated `dist` folder to your web root:
-```bash
-sudo cp -r dist/* /var/www/chat-with-pdf-client/
-```
-
-Configure Nginx reverse proxy at `/etc/nginx/sites-available/chat-with-pdf`:
-
-```nginx
-server {
-    listen 80;
-    server_name yourdomain.com;
-
-    root /var/www/chat-with-pdf-client;
-    index index.html;
-
-    # Single-page application route fallback
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-
-    # Reverse proxy backend API
-    location /api/ {
-        proxy_pass http://127.0.0.1:8000/api/;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    client_max_body_size 25M;
-}
-```
-
-Enable the site and obtain SSL with Certbot:
-```bash
-sudo ln -s /etc/nginx/sites-available/chat-with-pdf /etc/nginx/sites-enabled/
-sudo nginx -t
-sudo systemctl reload nginx
-sudo certbot --nginx -d yourdomain.com
-```
+Nginx inside the `frontend` container serves the built SPA on port `80` and reverse-proxies `/api/` and `/mcp` internally to `backend:8000` with `client_max_body_size 25M`.
 
 ---
 
-## API Endpoints
+## API Overview
 
-### Authentication (`/api/auth`)
-
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | /register | Register new user account |
-| POST | /verify-email | Validate 6-digit email OTP |
-| POST | /resend-code | Resend OTP code (60-second cooldown) |
-| POST | /login | Authenticate user, returns access token + set refresh cookie |
-| POST | /refresh | Rotate refresh token, issue fresh access token |
-| POST | /logout | Invalidate refresh token and clear cookie |
-| GET | /me | Retrieve authenticated user profile |
-| POST | /forgot-password | Dispatch password recovery OTP |
-| POST | /reset-password | Apply new password using OTP verification |
-
-### Document Management (`/api/documents`)
-
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | /upload | Upload PDF, extract text, chunk and index in ChromaDB |
-| GET | / | List uploaded documents for current user |
-| DELETE | /{document_id} | Remove document record and its vector chunks |
-
-### RAG and AI Agent Chat (`/api/chat`)
-
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | / | Submit query against document (standard RAG); returns answer and source pages |
-| POST | /agent | Multi-step Gemini AI Agent with tool calling (`list_user_documents`, `search_document`, `read_page_range`, `get_document_overview`, `send_summary_email`) and tool trace |
-
-### Model Context Protocol (`/mcp`)
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | /mcp/info | Public MCP server metadata, tool catalog, and resource templates |
-| POST | /mcp | Streamable HTTP JSON-RPC 2.0 MCP endpoint (Bearer JWT required for user data) |
-
-Connect local MCP clients (Claude Desktop, Cursor, VS Code, Antigravity) via stdio:
-
-```json
-{
-  "mcpServers": {
-    "chat-with-pdf": {
-      "command": "e:/AI project/chat-with-pdf/backend/venv/Scripts/python.exe",
-      "args": ["-m", "app.mcp_server", "--email", "your-email@gmail.com"],
-      "cwd": "e:/AI project/chat-with-pdf/backend"
-    }
-  }
-}
-```
-
-### Administration (`/api/admin`)
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | /users | List users with search and pagination |
-| GET | /users/{id} | Retrieve detailed user metadata |
-| PATCH | /users/{id} | Update user status (active/deactive) or role |
-| DELETE | /{user_id} | Cascade delete user, documents, and vector store data |
-| GET | /stats | Summary metrics (users, verified, active, documents) |
-
-### Health
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | /api/health | Service availability probe |
-
----
-
-## Production Readiness Checklist
-
-1. Access Token Security: Stored in memory in React client; never written to localStorage or cookies.
-2. Refresh Token Security: Stored in HTTP-only, SameSite=Lax cookie with rotation on every use and automatic family revocation upon reuse detection.
-3. Brute Force Protection: Account lockout after 5 consecutive failed login attempts with a 15-minute cooldown.
-4. Input Protection: Streaming upload chunk reader with strict 20MB limit preventing server memory exhaustion.
-5. SQL Concurrency: SQLite WAL mode with synchronous=NORMAL and 5000ms busy timeout preventing locks under concurrent traffic.
-6. RAG Grounding: System prompts strictly forbid external hallucination and enforce explicit insufficient information responses.
-7. Error Sanitization: Unhandled server exceptions are caught and sanitized to prevent internal traceback leaks.
+- **Auth (`/api/auth`)**: `POST /register`, `POST /verify-email`, `POST /resend-code` (60s cooldown), `POST /login`, `POST /refresh`, `POST /logout`, `GET /me`, `POST /forgot-password`, `POST /reset-password`
+- **Documents (`/api/documents`)**: `POST /upload`, `GET /`, `DELETE /{document_id}`, `GET /{document_id}/messages`, `DELETE /{document_id}/messages`
+- **Chat (`/api/chat`)**: `POST /` (multi-turn RAG), `POST /agent` (multi-step Gemini AI Agent with tool trace)
+- **Admin (`/api/admin`)**: `GET /users`, `GET /users/{id}`, `PATCH /users/{id}`, `DELETE /users/{id}`, `GET /stats`, `POST /test-email`
+- **MCP (`/mcp`)**: `GET /mcp/info`, `POST /mcp` (JSON-RPC 2.0)
+- **Health**: `GET /api/health`
